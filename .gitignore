@@ -11,3 +11,6 @@ target/
 
 # Logs
 logs/
+bench_data/
+data/
+dependency-reduced-pom.xml
