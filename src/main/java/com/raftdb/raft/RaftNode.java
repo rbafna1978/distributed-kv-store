@@ -414,15 +414,7 @@ public class RaftNode {
             LogEntry entry = getLogEntry(lastApplied);
             if (entry == null) continue;
             
-            Command cmd = entry.getCommand();
-            if (cmd.getOperation() != Command.Operation.GET) {
-                if (cmd.getOperation() == Command.Operation.SET) {
-                    kvStore.set(cmd.getKey(), cmd.getValue());
-                } else if (cmd.getOperation() == Command.Operation.DELETE) {
-                    kvStore.delete(cmd.getKey());
-                }
-                logger.debug("Applied index " + lastApplied + ": " + cmd.getOperation() + " " + cmd.getKey());
-            }
+            kvStore.apply(entry.getCommand());
 
             PendingWrite w = pendingWrites.remove(lastApplied);
             if (w != null) {

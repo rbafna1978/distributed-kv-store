@@ -35,6 +35,10 @@ message Command {
   Operation operation = 1;
   string key = 2;
   string value = 3; // Empty for GET/DELETE
+  // Request ID for writes: a client numbers its writes 1, 2, 3... and sends the same (clientId, seq) on every
+  // retry; the state machine applies each (clientId, seq) at most once. Empty clientId = no deduplication.
+  string clientId = 4;
+  int64 seq = 5;
 }
 
 message CommandResponse {
@@ -42,6 +46,7 @@ message CommandResponse {
   string value = 2; // For GET
   string leaderId = 3; // Redirect info if not leader
   string error = 4;
+  bool found = 5;      // GET: whether the key exists
 }
 
 // RPC Messages
@@ -99,4 +104,5 @@ message SnapshotFile {
 // State machine contents inside a snapshot.
 message KvSnapshot {
   map<string, string> data = 1;
+  map<string, int64> lastSeq = 2;  // dedup table: highest applied seq per clientId
 }
