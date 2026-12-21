@@ -42,7 +42,7 @@ public class RaftClient {
     public void requestVote(String peerId, VoteRequest request, StreamObserver<VoteResponse> observer) {
         RaftServiceGrpc.RaftServiceStub stub = stubs.get(peerId);
         if (stub != null) {
-            stub.requestVote(request, observer);
+            stub.withDeadlineAfter(config.electionTimeoutMs, TimeUnit.MILLISECONDS).requestVote(request, observer);
         } else {
             logger.error("No connection to peer: " + peerId);
             observer.onError(new RuntimeException("No connection to peer"));
@@ -52,7 +52,7 @@ public class RaftClient {
     public void appendEntries(String peerId, AppendEntriesRequest request, StreamObserver<AppendEntriesResponse> observer) {
         RaftServiceGrpc.RaftServiceStub stub = stubs.get(peerId);
         if (stub != null) {
-            stub.appendEntries(request, observer);
+            stub.withDeadlineAfter(config.electionTimeoutMs, TimeUnit.MILLISECONDS).appendEntries(request, observer);
         } else {
             logger.error("No connection to peer: " + peerId);
             observer.onError(new RuntimeException("No connection to peer"));

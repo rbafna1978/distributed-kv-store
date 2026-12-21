@@ -217,6 +217,8 @@ public class RaftNode {
             }
             
             pendingRequests.put(index, future);
+            replication.replicate(false);
+            replication.updateCommitIndex(); // a single-node cluster commits on its own
         } finally {
             lock.unlock();
         }
@@ -302,7 +304,7 @@ public class RaftNode {
             lock.lock();
             try {
                 if (state == RaftState.LEADER) {
-                    replication.sendHeartbeats();
+                    replication.replicate(true);
                 } else {
                     heartbeatTimer.cancel(false);
                 }

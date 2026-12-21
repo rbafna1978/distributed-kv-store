@@ -1,0 +1,84 @@
+package com.raftdb;
+
+import com.raftdb.config.Config;
+import com.raftdb.raft.RaftNode;
+import com.raftdb.raft.RaftState;
+import com.raftdb.rpc.ClientServiceImpl;
+import com.raftdb.rpc.RaftClient;
+import com.raftdb.rpc.RaftServiceImpl;
+import com.raftdb.storage.KVStore;
+import io.grpc.Server;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+
+import java.nio.file.Path;
+import java.util.*;
+import java.util.function.Consumer;
+
+/** N Raft nodes in this JVM, talking real gRPC over localhost. Nodes can be crashed and restarted on the same data dir. */
+public class LocalCluster implements AutoCloseable {
+    public final Map<String, Config.Member> members;
+    private final Path dataRoot;
+    private final Consumer<Config> tune;
+    private final Map<String, RaftNode> nodes = new LinkedHashMap<>();
+    private final Map<String, Server> servers = new HashMap<>();
+    private final Map<String, RaftClient> clients = new HashMap<>();
+
+    public LocalCluster(int n, Path dataRoot, Consumer<Config> tune) {
+        this.members = TestSupport.cluster(n);
+        this.dataRoot = dataRoot;
+        this.tune = tune;
+    }
+
+    public LocalCluster startAll() {
+        members.keySet().forEach(this::start);
+        return this;
+    }
+
+    public RaftNode start(String id) {
+        try {
+            Config c = TestSupport.config(id, members, dataRoot);
+            tune.accept(c);
+            RaftClient rc = new RaftClient(c);
+            RaftNode node = new RaftNode(c, new KVStore(), rc);
+            Server s = NettyServerBuilder.forAddress(new java.net.InetSocketAddress("127.0.0.1", c.getPort()))
+                    .addService(new RaftServiceImpl(node)).addService(new ClientServiceImpl(node)).build().start();
+            node.start();
+            nodes.put(id, node);
+            servers.put(id, s);
+            clients.put(id, rc);
+            return node;
+        } catch (java.io.IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /** Crash: stop timers, server and channels. Durable state stays on disk. */
+    public void stop(String id) {
+        RaftNode n = nodes.remove(id);
+        if (n == null) return;
+        n.stop();
+        servers.remove(id).shutdownNow();
+        clients.remove(id).shutdown();
+    }
+
+    public RaftNode node(String id) { return nodes.get(id); }
+    public Collection<RaftNode> running() { return nodes.values(); }
+
+    public String waitForLeader(long timeoutMs) {
+        long end = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < end) {
+            for (var e : nodes.entrySet()) if (e.getValue().getState() == RaftState.LEADER) return e.getKey();
+            sleep(10);
+        }
+        throw new AssertionError("no leader within " + timeoutMs + "ms");
+    }
+
+    public static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { throw new RuntimeException(e); }
+    }
+
+    @Override
+    public void close() {
+        new ArrayList<>(nodes.keySet()).forEach(this::stop);
+    }
+}
