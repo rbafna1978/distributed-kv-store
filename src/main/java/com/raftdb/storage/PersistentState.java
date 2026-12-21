@@ -1,7 +1,9 @@
 package com.raftdb.storage;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.raftdb.proto.LogEntry;
+import com.raftdb.proto.SnapshotFile;
 
 import java.io.*;
 import java.nio.ByteBuffer;
@@ -9,34 +11,38 @@ import java.nio.channels.FileChannel;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.zip.CRC32;
 
 import static java.nio.file.StandardOpenOption.*;
 
 /**
- * Raft's persistent state (Figure 2): currentTerm, votedFor and the log, kept in memory and on disk.
+ * Raft's persistent state (Figure 2) plus the latest snapshot, kept in memory and on disk.
  * Every mutating method has fsynced its change before it returns, so callers may reply to an RPC right after.
  *
  * Files in the data dir:
- *   meta  term + votedFor, replaced atomically (write tmp, fsync, rename, fsync dir)
- *   log   records of [int length][int crc32][LogEntry bytes], appended; a bad or partial tail is cut off on load
+ *   meta      term + votedFor, replaced atomically (write tmp, fsync, rename, fsync dir)
+ *   snapshot  SnapshotFile proto (last included index/term + state machine bytes), replaced atomically
+ *   log       records of [int length][int crc32][LogEntry bytes] for entries after the snapshot;
+ *             appended, truncated in place, rewritten after a snapshot; a bad or partial tail is cut off on load
  */
 public class PersistentState implements Closeable {
     private final Path dir;
     private long currentTerm = 0;
     private String votedFor = null;
-    /** entries.get(i) has index i; index 0 is a sentinel (term 0) that is never written. */
+    private byte[] snapshotData = new byte[0];
+    /** entries.get(0) is a marker for the snapshot point (index snapshotIndex, its term, no command). */
     private final List<LogEntry> entries = new ArrayList<>();
-    /** offsets.get(i) = byte offset in the log file where entry i+1 starts. */
+    /** offsets.get(i) = byte offset in the log file of entries.get(i + 1). */
     private final List<Long> offsets = new ArrayList<>();
-    private final FileChannel log;
+    private FileChannel log;
 
     public PersistentState(Path dir) {
         this.dir = dir;
         try {
             Files.createDirectories(dir);
-            entries.add(LogEntry.newBuilder().setTerm(0).setIndex(0).build());
             loadMeta();
+            loadSnapshot();
             log = FileChannel.open(dir.resolve("log"), CREATE, READ, WRITE);
             loadLog();
             fsyncDir();
@@ -49,7 +55,7 @@ public class PersistentState implements Closeable {
     public synchronized String getVotedFor() { return votedFor; }
 
     public synchronized void setTermAndVote(long term, String vote) {
-        if (term == currentTerm && java.util.Objects.equals(vote, votedFor)) return;
+        if (term == currentTerm && Objects.equals(vote, votedFor)) return;
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bytes);
@@ -64,18 +70,24 @@ public class PersistentState implements Closeable {
         votedFor = vote;
     }
 
-    public synchronized long getLastLogIndex() { return entries.size() - 1; }
+    public synchronized long getSnapshotIndex() { return entries.get(0).getIndex(); }
+    public synchronized long getSnapshotTerm() { return entries.get(0).getTerm(); }
+    public synchronized byte[] getSnapshotData() { return snapshotData; }
+
+    public synchronized long getLastLogIndex() { return getSnapshotIndex() + entries.size() - 1; }
     public synchronized long getLastLogTerm() { return entries.get(entries.size() - 1).getTerm(); }
 
-    /** The entry at index, or null if there is none. Index 0 is the sentinel. */
+    /** The entry at index, or null if it is compacted away or past the end. At the snapshot index: the marker. */
     public synchronized LogEntry getEntry(long index) {
-        return index < 0 || index >= entries.size() ? null : entries.get((int) index);
+        long i = index - getSnapshotIndex();
+        return i < 0 || i >= entries.size() ? null : entries.get((int) i);
     }
 
-    /** Up to max entries starting at from. */
+    /** Up to max entries starting at from (from must be after the snapshot index). */
     public synchronized List<LogEntry> getEntries(long from, int max) {
-        if (from >= entries.size()) return List.of();
-        return new ArrayList<>(entries.subList((int) from, (int) Math.min(entries.size(), from + max)));
+        long i = from - getSnapshotIndex();
+        if (i < 1 || i >= entries.size()) return List.of();
+        return new ArrayList<>(entries.subList((int) i, (int) Math.min(entries.size(), i + max)));
     }
 
     /** Appends entries whose indexes continue the log, and fsyncs. */
@@ -86,7 +98,7 @@ public class PersistentState implements Closeable {
             long pos = log.size();
             List<Long> newOffsets = new ArrayList<>();
             for (LogEntry e : newEntries) {
-                if (e.getIndex() != entries.size() + newOffsets.size()) {
+                if (e.getIndex() != getLastLogIndex() + 1 + newOffsets.size()) {
                     throw new IllegalStateException("append out of order: " + e.getIndex() + " after " + getLastLogIndex());
                 }
                 newOffsets.add(pos + buf.size());
@@ -101,18 +113,42 @@ public class PersistentState implements Closeable {
         }
     }
 
-    /** Deletes the entry at index and everything after it, and fsyncs. */
+    /** Deletes the entry at index and everything after it, and fsyncs. Committed (snapshotted) entries can't be removed. */
     public synchronized void truncateFrom(long index) {
-        if (index >= entries.size()) return;
-        if (index < 1) throw new IllegalArgumentException("cannot truncate the sentinel");
+        long i = index - getSnapshotIndex();
+        if (i >= entries.size()) return;
+        if (i < 1) throw new IllegalArgumentException("cannot truncate at or before the snapshot: " + index);
         try {
-            log.truncate(offsets.get((int) index - 1));
+            log.truncate(offsets.get((int) i - 1));
             log.force(false);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        entries.subList((int) index, entries.size()).clear();
-        offsets.subList((int) index - 1, offsets.size()).clear();
+        entries.subList((int) i, entries.size()).clear();
+        offsets.subList((int) i - 1, offsets.size()).clear();
+    }
+
+    /**
+     * Stores a snapshot covering everything up to index (whose entry has the given term) and drops those entries.
+     * If our log has no entry at index with that term, the rest of our log can't be trusted and is dropped too
+     * (Raft §7, InstallSnapshot receiver rules 6-7).
+     */
+    public synchronized void saveSnapshot(long index, long term, byte[] data) {
+        if (index <= getSnapshotIndex()) return;
+        try {
+            writeAtomically("snapshot", SnapshotFile.newBuilder().setLastIncludedIndex(index)
+                    .setLastIncludedTerm(term).setData(ByteString.copyFrom(data)).build().toByteArray());
+            LogEntry at = getEntry(index);
+            List<LogEntry> keep = at != null && at.getTerm() == term
+                    ? new ArrayList<>(entries.subList((int) (index - getSnapshotIndex()) + 1, entries.size()))
+                    : List.of();
+            snapshotData = data;
+            entries.clear();
+            entries.add(marker(index, term));
+            rewriteLog(keep);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override
@@ -125,6 +161,10 @@ public class PersistentState implements Closeable {
 
     // --- disk format ---
 
+    private static LogEntry marker(long index, long term) {
+        return LogEntry.newBuilder().setIndex(index).setTerm(term).build();
+    }
+
     private static void writeRecord(ByteArrayOutputStream buf, byte[] data) throws IOException {
         CRC32 crc = new CRC32();
         crc.update(data);
@@ -132,6 +172,26 @@ public class PersistentState implements Closeable {
         out.writeInt(data.length);
         out.writeInt((int) crc.getValue());
         out.write(data);
+    }
+
+    /** Replaces the log file with exactly these entries (which follow the marker). */
+    private void rewriteLog(List<LogEntry> keep) throws IOException {
+        Path tmp = dir.resolve("log.tmp");
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        offsets.clear();
+        for (LogEntry e : keep) {
+            offsets.add((long) buf.size());
+            writeRecord(buf, e.toByteArray());
+        }
+        try (FileChannel ch = FileChannel.open(tmp, CREATE, WRITE, TRUNCATE_EXISTING)) {
+            ch.write(ByteBuffer.wrap(buf.toByteArray()));
+            ch.force(true);
+        }
+        log.close();
+        Files.move(tmp, dir.resolve("log"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        fsyncDir();
+        log = FileChannel.open(dir.resolve("log"), CREATE, READ, WRITE);
+        entries.addAll(keep);
     }
 
     private void loadMeta() throws IOException {
@@ -145,11 +205,24 @@ public class PersistentState implements Closeable {
         }
     }
 
+    private void loadSnapshot() throws IOException {
+        Path p = dir.resolve("snapshot");
+        if (!Files.exists(p)) {
+            entries.add(marker(0, 0));
+            return;
+        }
+        SnapshotFile f = SnapshotFile.parseFrom(Files.readAllBytes(p));
+        snapshotData = f.getData().toByteArray();
+        entries.add(marker(f.getLastIncludedIndex(), f.getLastIncludedTerm()));
+    }
+
     private void loadLog() throws IOException {
         long size = log.size();
-        ByteBuffer all = ByteBuffer.allocate((int) size); // ponytail: whole log read into memory on start; fine while compaction keeps it small
+        ByteBuffer all = ByteBuffer.allocate((int) size); // ponytail: whole log read on start; compaction keeps it small
         while (all.hasRemaining() && log.read(all, all.position()) > 0) { }
         all.flip();
+        List<LogEntry> read = new ArrayList<>();
+        List<Long> readOffsets = new ArrayList<>();
         long good = 0;
         while (all.remaining() >= 8) {
             int len = all.getInt();
@@ -166,15 +239,30 @@ public class PersistentState implements Closeable {
             } catch (InvalidProtocolBufferException ex) {
                 break;
             }
-            if (e.getIndex() != entries.size()) break;
-            offsets.add(good);
-            entries.add(e);
+            if (!read.isEmpty() && e.getIndex() != read.get(read.size() - 1).getIndex() + 1) break;
+            readOffsets.add(good);
+            read.add(e);
             good += 8 + len;
         }
-        if (good < size) {
-            log.truncate(good); // partial or corrupt tail from a crash mid-append; it was never acknowledged
-            log.force(false);
+
+        long snap = getSnapshotIndex();
+        boolean startsRight = read.isEmpty() || read.get(0).getIndex() == snap + 1;
+        if (startsRight) {
+            entries.addAll(read);
+            offsets.addAll(readOffsets);
+            if (good < size) {
+                log.truncate(good); // partial or corrupt tail from a crash mid-append; it was never acknowledged
+                log.force(false);
+            }
+            return;
         }
+        // We crashed between writing a snapshot and rewriting the log: keep only what follows the snapshot,
+        // and only if the log agrees with the snapshot at its last included index.
+        List<LogEntry> keep = new ArrayList<>();
+        boolean agrees = read.stream().noneMatch(e -> e.getIndex() == snap && e.getTerm() != getSnapshotTerm());
+        if (agrees) for (LogEntry e : read) if (e.getIndex() > snap) keep.add(e);
+        if (!keep.isEmpty() && keep.get(0).getIndex() != snap + 1) keep.clear();
+        rewriteLog(keep);
     }
 
     private void writeAtomically(String name, byte[] data) throws IOException {

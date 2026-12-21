@@ -46,6 +46,7 @@ public class Main {
         Server grpcServer = io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(new java.net.InetSocketAddress("127.0.0.1", config.getPort()))
                 .addService(new RaftServiceImpl(raftNode))
                 .addService(new ClientServiceImpl(raftNode))
+                .maxInboundMessageSize(Config.MAX_MESSAGE_BYTES)
                 .build()
                 .start();
 

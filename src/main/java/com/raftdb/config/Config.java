@@ -22,6 +22,9 @@ public class Config {
     public int maxEntriesPerAppend = 512;
     public String bindHost = "127.0.0.1";
 
+    /** gRPC message limit; a snapshot is sent as one message, so state must stay below this. */
+    public static final int MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+
     public Config(String nodeId, Map<String, Member> members, Path dataDir) {
         if (!members.containsKey(nodeId)) {
             throw new IllegalArgumentException("Unknown node: " + nodeId + " (cluster: " + members.keySet() + ")");

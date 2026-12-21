@@ -10,6 +10,7 @@ option java_outer_classname = "RaftProto";
 service RaftService {
   rpc RequestVote (VoteRequest) returns (VoteResponse) {}
   rpc AppendEntries (AppendEntriesRequest) returns (AppendEntriesResponse) {}
+  rpc InstallSnapshot (InstallSnapshotRequest) returns (InstallSnapshotResponse) {}
 }
 
 // Service for External Clients
@@ -72,4 +73,29 @@ message AppendEntriesResponse {
   // and the first index the follower holds with that term (or its last index + 1 when its log is too short).
   int64 conflictTerm = 4;
   int64 conflictIndex = 5;
+}
+
+// Whole snapshot in one message (no chunking).
+message InstallSnapshotRequest {
+  int64 term = 1;
+  string leaderId = 2;
+  int64 lastIncludedIndex = 3;
+  int64 lastIncludedTerm = 4;
+  bytes data = 5;
+}
+
+message InstallSnapshotResponse {
+  int64 term = 1;
+}
+
+// On-disk snapshot file.
+message SnapshotFile {
+  int64 lastIncludedIndex = 1;
+  int64 lastIncludedTerm = 2;
+  bytes data = 3;
+}
+
+// State machine contents inside a snapshot.
+message KvSnapshot {
+  map<string, string> data = 1;
 }

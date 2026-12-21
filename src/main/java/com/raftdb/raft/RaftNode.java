@@ -51,6 +51,11 @@ public class RaftNode {
         
         this.election = new Election(this);
         this.replication = new Replication(this);
+
+        if (persistentState.getSnapshotIndex() > 0) {
+            kvStore.restore(persistentState.getSnapshotData());
+            commitIndex = lastApplied = persistentState.getSnapshotIndex();
+        }
     }
 
     public void start() {
@@ -78,6 +83,10 @@ public class RaftNode {
     public long getLastLogIndex() { return persistentState.getLastLogIndex(); }
     public long getLastLogTerm() { return persistentState.getLastLogTerm(); }
     public long getCommitIndex() { return commitIndex; }
+    public long getLastApplied() { return lastApplied; }
+    public long getSnapshotIndex() { return persistentState.getSnapshotIndex(); }
+    public long getSnapshotTerm() { return persistentState.getSnapshotTerm(); }
+    public byte[] getSnapshotData() { return persistentState.getSnapshotData(); }
 
     public void setCommitIndex(long index) {
         this.commitIndex = index;
@@ -147,20 +156,31 @@ public class RaftNode {
             leaderId = request.getLeaderId();
             resetElectionTimer();
 
+            // Entries up to our snapshot are committed, so they match the leader's; skip them.
+            long prevIndex = request.getPrevLogIndex();
+            long prevTerm = request.getPrevLogTerm();
+            List<LogEntry> incoming = request.getEntriesList();
+            long snap = persistentState.getSnapshotIndex();
+            if (prevIndex < snap) {
+                int skip = (int) Math.min(incoming.size(), snap - prevIndex);
+                incoming = incoming.subList(skip, incoming.size());
+                prevIndex = snap;
+                prevTerm = persistentState.getSnapshotTerm();
+            }
+
             // Log consistency check
-            LogEntry prevEntry = getLogEntry(request.getPrevLogIndex());
+            LogEntry prevEntry = getLogEntry(prevIndex);
             if (prevEntry == null) {
                 return response.setSuccess(false).setConflictTerm(0).setConflictIndex(getLastLogIndex() + 1).build();
             }
-            if (prevEntry.getTerm() != request.getPrevLogTerm()) {
+            if (prevEntry.getTerm() != prevTerm) {
                 long conflictTerm = prevEntry.getTerm();
                 long first = prevEntry.getIndex();
-                while (first > 1 && getLogEntry(first - 1).getTerm() == conflictTerm) first--;
+                while (first > snap + 1 && getLogEntry(first - 1).getTerm() == conflictTerm) first--;
                 return response.setSuccess(false).setConflictTerm(conflictTerm).setConflictIndex(first).build();
             }
 
             // Append new entries
-            List<LogEntry> incoming = request.getEntriesList();
             int i = 0;
             for (; i < incoming.size(); i++) {
                 LogEntry mine = getLogEntry(incoming.get(i).getIndex());
@@ -174,13 +194,37 @@ public class RaftNode {
 
             // Update commit index
             // Only entries this request verified are known to match the leader; anything past them may be stale.
-            long lastNew = request.getPrevLogIndex() + incoming.size();
+            long lastNew = prevIndex + incoming.size();
             if (request.getLeaderCommit() > commitIndex && lastNew > commitIndex) {
                 setCommitIndex(Math.min(request.getLeaderCommit(), lastNew));
             }
 
             return response.setSuccess(true).build();
 
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
+        lock.lock();
+        try {
+            if (request.getTerm() > getCurrentTerm() || (request.getTerm() == getCurrentTerm() && state != RaftState.FOLLOWER)) {
+                convertToFollower(request.getTerm());
+            }
+            InstallSnapshotResponse response = InstallSnapshotResponse.newBuilder().setTerm(getCurrentTerm()).build();
+            if (request.getTerm() < getCurrentTerm()) return response;
+            leaderId = request.getLeaderId();
+            resetElectionTimer();
+            if (request.getLastIncludedIndex() <= lastApplied) return response; // we already have all of it
+
+            byte[] data = request.getData().toByteArray();
+            persistentState.saveSnapshot(request.getLastIncludedIndex(), request.getLastIncludedTerm(), data);
+            kvStore.restore(data);
+            lastApplied = request.getLastIncludedIndex();
+            commitIndex = Math.max(commitIndex, lastApplied);
+            logger.info("Installed snapshot through index " + lastApplied + " from " + leaderId);
+            return response;
         } finally {
             lock.unlock();
         }
@@ -315,13 +359,17 @@ public class RaftNode {
                 } else if (cmd.getOperation() == Command.Operation.DELETE) {
                     kvStore.delete(cmd.getKey());
                 }
-                logger.info("Applied index " + lastApplied + ": " + cmd.getOperation() + " " + cmd.getKey());
+                logger.debug("Applied index " + lastApplied + ": " + cmd.getOperation() + " " + cmd.getKey());
             }
 
             CompletableFuture<Boolean> future = pendingRequests.remove(lastApplied);
             if (future != null) {
                 future.complete(true);
             }
+        }
+        if (lastApplied - persistentState.getSnapshotIndex() >= config.snapshotThreshold) {
+            // ponytail: snapshot taken synchronously under the lock; O(state size) pause. Copy-on-write state if it hurts.
+            persistentState.saveSnapshot(lastApplied, getLogEntry(lastApplied).getTerm(), kvStore.snapshot());
         }
     }
 

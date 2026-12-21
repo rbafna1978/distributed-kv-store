@@ -2,6 +2,9 @@ package com.raftdb.raft;
 
 import com.raftdb.proto.AppendEntriesRequest;
 import com.raftdb.proto.AppendEntriesResponse;
+import com.raftdb.proto.InstallSnapshotRequest;
+import com.raftdb.proto.InstallSnapshotResponse;
+import com.google.protobuf.ByteString;
 import com.raftdb.proto.LogEntry;
 import io.grpc.stub.StreamObserver;
 
@@ -50,6 +53,10 @@ public class Replication {
 
     private void sendAppendEntries(String peerId) {
         long next = nextIndex.get(peerId);
+        if (next <= node.getSnapshotIndex()) {
+            sendSnapshot(peerId); // the entries it needs are compacted away
+            return;
+        }
         long prevLogIndex = next - 1;
         LogEntry prevEntry = node.getLogEntry(prevLogIndex);
         long prevLogTerm = (prevEntry != null) ? prevEntry.getTerm() : 0;
@@ -85,7 +92,7 @@ public class Replication {
                         updateCommitIndex();
                     } else {
                         nextIndex.put(peerId, nextIndexAfterReject(response.getConflictTerm(), response.getConflictIndex(),
-                                i -> node.getLogEntry(i).getTerm(), node.getLastLogIndex()));
+                                Replication.this::termAt, node.getLastLogIndex()));
                     }
                     if (behind(peerId)) sendAppendEntries(peerId);
                 } finally {
@@ -98,6 +105,57 @@ public class Replication {
                 node.lock.lock();
                 try {
                     inFlight.remove(peerId); // the next heartbeat retries
+                } finally {
+                    node.lock.unlock();
+                }
+            }
+
+            @Override
+            public void onCompleted() {
+            }
+        });
+    }
+
+    private long termAt(long index) {
+        LogEntry e = node.getLogEntry(index);
+        return e == null ? -1 : e.getTerm();
+    }
+
+    private void sendSnapshot(String peerId) {
+        InstallSnapshotRequest request = InstallSnapshotRequest.newBuilder()
+                .setTerm(node.getCurrentTerm())
+                .setLeaderId(node.getConfig().getNodeId())
+                .setLastIncludedIndex(node.getSnapshotIndex())
+                .setLastIncludedTerm(node.getSnapshotTerm())
+                .setData(ByteString.copyFrom(node.getSnapshotData()))
+                .build();
+        inFlight.add(peerId);
+        node.getRaftClient().installSnapshot(peerId, request, new StreamObserver<>() {
+            @Override
+            public void onNext(InstallSnapshotResponse response) {
+                node.lock.lock();
+                try {
+                    inFlight.remove(peerId);
+                    if (response.getTerm() > node.getCurrentTerm()) {
+                        node.convertToFollower(response.getTerm());
+                        return;
+                    }
+                    if (node.getState() != RaftState.LEADER || node.getCurrentTerm() != request.getTerm()) return;
+                    long idx = request.getLastIncludedIndex();
+                    if (idx > matchIndex.get(peerId)) matchIndex.put(peerId, idx);
+                    nextIndex.put(peerId, Math.max(nextIndex.get(peerId), idx + 1));
+                    updateCommitIndex();
+                    if (behind(peerId)) sendAppendEntries(peerId);
+                } finally {
+                    node.lock.unlock();
+                }
+            }
+
+            @Override
+            public void onError(Throwable t) {
+                node.lock.lock();
+                try {
+                    inFlight.remove(peerId);
                 } finally {
                     node.lock.unlock();
                 }

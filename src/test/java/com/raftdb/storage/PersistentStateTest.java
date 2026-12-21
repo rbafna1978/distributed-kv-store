@@ -70,4 +70,59 @@ class PersistentStateTest {
         r.close();
         assertEquals(e(3, 2), new PersistentState(dir).getEntry(3));
     }
+
+    static List<LogEntry> range(long from, long to, long term) {
+        List<LogEntry> l = new java.util.ArrayList<>();
+        for (long i = from; i <= to; i++) l.add(e(i, term));
+        return l;
+    }
+
+    @Test
+    void snapshotCompactsLogAndSurvivesRestart() {
+        PersistentState s = new PersistentState(dir);
+        s.append(range(1, 10, 1));
+        s.saveSnapshot(6, 1, new byte[]{42});
+        assertNull(s.getEntry(5));
+        assertEquals(e(7, 1), s.getEntry(7));
+        assertEquals(10, s.getLastLogIndex());
+        s.close();
+
+        PersistentState r = new PersistentState(dir);
+        assertEquals(6, r.getSnapshotIndex());
+        assertEquals(1, r.getSnapshotTerm());
+        assertArrayEquals(new byte[]{42}, r.getSnapshotData());
+        assertFalse(r.getEntry(6).hasCommand(), "index 6 is the snapshot marker");
+        assertEquals(1, r.getEntry(6).getTerm());
+        assertEquals(List.of(e(7, 1), e(8, 1)), r.getEntries(7, 2));
+        r.truncateFrom(9);
+        r.append(List.of(e(9, 2)));
+        r.close();
+        PersistentState again = new PersistentState(dir);
+        assertEquals(9, again.getLastLogIndex());
+        assertEquals(2, again.getLastLogTerm());
+    }
+
+    @Test
+    void snapshotThatConflictsWithLogReplacesWholeLog() {
+        PersistentState s = new PersistentState(dir);
+        s.append(range(1, 5, 1));
+        s.saveSnapshot(4, 2, new byte[]{1}); // leader's entry 4 has term 2: our 1..5 are not its log
+        assertEquals(4, s.getLastLogIndex());
+        assertEquals(2, s.getLastLogTerm());
+        s.close();
+        PersistentState r = new PersistentState(dir);
+        assertEquals(4, r.getLastLogIndex());
+        r.append(List.of(e(5, 2)));
+        assertEquals(e(5, 2), r.getEntry(5));
+    }
+
+    @Test
+    void snapshotBeyondLogEndReplacesWholeLog() {
+        PersistentState s = new PersistentState(dir);
+        s.append(range(1, 3, 1));
+        s.saveSnapshot(100, 4, new byte[]{1});
+        assertEquals(100, s.getLastLogIndex());
+        assertEquals(4, s.getLastLogTerm());
+        assertNull(s.getEntry(3));
+    }
 }

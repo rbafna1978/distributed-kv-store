@@ -6,6 +6,8 @@ import com.raftdb.proto.VoteRequest;
 import com.raftdb.proto.VoteResponse;
 import com.raftdb.proto.AppendEntriesRequest;
 import com.raftdb.proto.AppendEntriesResponse;
+import com.raftdb.proto.InstallSnapshotRequest;
+import com.raftdb.proto.InstallSnapshotResponse;
 import com.raftdb.util.Logger;
 import io.grpc.ManagedChannel;
 import io.grpc.stub.StreamObserver;
@@ -32,6 +34,7 @@ public class RaftClient {
             logger.info("Creating channel to " + peerId + " at " + m.host() + ":" + m.raftPort());
             ManagedChannel channel = io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
                     .forAddress(m.host(), m.raftPort())
+                    .maxInboundMessageSize(Config.MAX_MESSAGE_BYTES)
                     .usePlaintext()
                     .build();
             channels.put(peerId, channel);
@@ -55,6 +58,15 @@ public class RaftClient {
             stub.withDeadlineAfter(config.electionTimeoutMs, TimeUnit.MILLISECONDS).appendEntries(request, observer);
         } else {
             logger.error("No connection to peer: " + peerId);
+            observer.onError(new RuntimeException("No connection to peer"));
+        }
+    }
+
+    public void installSnapshot(String peerId, InstallSnapshotRequest request, StreamObserver<InstallSnapshotResponse> observer) {
+        RaftServiceGrpc.RaftServiceStub stub = stubs.get(peerId);
+        if (stub != null) {
+            stub.withDeadlineAfter(10, TimeUnit.SECONDS).installSnapshot(request, observer);
+        } else {
             observer.onError(new RuntimeException("No connection to peer"));
         }
     }

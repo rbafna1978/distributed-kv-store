@@ -41,7 +41,8 @@ public class LocalCluster implements AutoCloseable {
             RaftClient rc = new RaftClient(c);
             RaftNode node = new RaftNode(c, new KVStore(), rc);
             Server s = NettyServerBuilder.forAddress(new java.net.InetSocketAddress("127.0.0.1", c.getPort()))
-                    .addService(new RaftServiceImpl(node)).addService(new ClientServiceImpl(node)).build().start();
+                    .addService(new RaftServiceImpl(node)).addService(new ClientServiceImpl(node))
+                    .maxInboundMessageSize(Config.MAX_MESSAGE_BYTES).build().start();
             node.start();
             nodes.put(id, node);
             servers.put(id, s);
