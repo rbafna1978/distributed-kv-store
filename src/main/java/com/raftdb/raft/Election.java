@@ -34,6 +34,11 @@ public class Election {
         int totalNodes = node.getConfig().getPeerIds().size() + 1;
         int requiredVotes = totalNodes / 2 + 1;
 
+        if (votes.get() >= requiredVotes) { // single-node cluster: our own vote is a majority
+            node.convertToLeader();
+            return;
+        }
+
         for (String peerId : node.getConfig().getPeerIds()) {
             node.getRaftClient().requestVote(peerId, request, new StreamObserver<VoteResponse>() {
                 @Override

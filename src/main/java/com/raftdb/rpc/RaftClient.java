@@ -44,7 +44,15 @@ public class RaftClient {
         }
     }
 
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> sent = new ConcurrentHashMap<>();
+
+    /** RPCs attempted to a peer so far (blocked ones included). */
+    public long sentTo(String peerId) {
+        return sent.computeIfAbsent(peerId, p -> new java.util.concurrent.atomic.AtomicLong()).get();
+    }
+
     private RaftServiceGrpc.RaftServiceStub stub(String peerId) {
+        sent.computeIfAbsent(peerId, p -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
         if (blocked.contains(peerId)) return null;
         ManagedChannel ch = channels.get(peerId);
         // gRPC backs off reconnects for up to minutes and fails calls fast meanwhile; Raft's own timers already

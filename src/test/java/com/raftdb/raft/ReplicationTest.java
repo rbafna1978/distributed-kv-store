@@ -49,6 +49,27 @@ class ReplicationTest {
             assertNull(c.node(fresh).read("x").get(3, TimeUnit.SECONDS), "x was never committed");
             java.util.concurrent.ExecutionException e = assertThrows(java.util.concurrent.ExecutionException.class,
                     () -> lost.get(1, TimeUnit.SECONDS), "write that was overwritten must fail, not succeed");
+            // It failed when the old leader stepped down, before anyone knew whether it would commit:
+            // callers must not be told "Not Leader" (= not applied, safe to resend without a request ID).
+            assertTrue(e.getCause().getMessage().startsWith("Unknown outcome"), e.getCause().getMessage());
+        }
+    }
+
+    @Test
+    void deadFollowerIsRetriedAtHeartbeatPaceNotPerWrite() {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> cfg.heartbeatMs = 50).startAll()) {
+            c.set("warmup", "1");
+            String leaderId = c.waitForLeader(10_000);
+            String dead = c.members.keySet().stream().filter(id -> !id.equals(leaderId)).findFirst().get();
+            c.stop(dead);
+            LocalCluster.sleep(200);
+            com.raftdb.rpc.RaftClient rc = c.node(leaderId).getRaftClient();
+            long before = rc.sentTo(dead);
+            long t0 = System.currentTimeMillis();
+            for (int i = 0; i < 300; i++) c.set("k" + i, "v");
+            long ms = System.currentTimeMillis() - t0;
+            long sent = rc.sentTo(dead) - before;
+            assertTrue(sent <= ms / 50 + 10, sent + " RPCs to a dead peer in " + ms + "ms for 300 writes; heartbeat is 50ms");
         }
     }
 

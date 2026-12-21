@@ -82,6 +82,7 @@ public class Main {
             http.createContext("/api/set", ex -> {
                 if (!method(ex, "POST")) return;
                 String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                if (jsonField(body, "key").isEmpty()) { send(ex, 400, "{\"error\":\"key required\"}"); return; }
                 Command cmd = Command.newBuilder().setOperation(Command.Operation.SET)
                         .setKey(jsonField(body, "key")).setValue(jsonField(body, "value")).build();
                 respond(ex, node.propose(cmd).thenApply(ok -> "{\"status\":\"ok\"}"));
@@ -89,11 +90,14 @@ public class Main {
             http.createContext("/api/get", ex -> {
                 if (!method(ex, "GET")) return;
                 String key = query(ex).get("key");
+                if (key == null || key.isEmpty()) { send(ex, 400, "{\"error\":\"key required\"}"); return; }
                 respond(ex, node.read(key).thenApply(v -> "{\"value\":" + (v == null ? "null" : quote(v)) + "}"));
             });
             http.createContext("/api/delete", ex -> {
                 if (!method(ex, "DELETE")) return;
-                Command cmd = Command.newBuilder().setOperation(Command.Operation.DELETE).setKey(query(ex).get("key")).build();
+                String key = query(ex).get("key");
+                if (key == null || key.isEmpty()) { send(ex, 400, "{\"error\":\"key required\"}"); return; }
+                Command cmd = Command.newBuilder().setOperation(Command.Operation.DELETE).setKey(key).build();
                 respond(ex, node.propose(cmd).thenApply(ok -> "{\"status\":\"ok\"}"));
             });
             http.createContext("/admin/status", ex -> send(ex, 200, node.statusJson()));
@@ -121,7 +125,7 @@ public class Main {
                         Config.Member m = leader == null ? null : config.getMember(leader);
                         if (m != null) ex.getResponseHeaders().set("Location", "http://" + m.host() + ":" + m.httpPort() + ex.getRequestURI());
                         send(ex, 503, "{\"error\":" + quote(msg) + ",\"leader\":" + (leader == null ? "null" : quote(leader)) + "}");
-                    } else if (msg.contains("Timeout")) {
+                    } else if (msg.contains("Timeout") || msg.startsWith("Unknown outcome")) {
                         send(ex, 504, "{\"error\":\"timeout: outcome unknown\"}");
                     } else {
                         send(ex, 500, "{\"error\":" + quote(msg) + "}");

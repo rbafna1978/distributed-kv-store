@@ -26,6 +26,26 @@ class ReadIndexTest {
     }
 
     @Test
+    void readWithoutKeyFailsAloneAndLeavesNodeHealthy() throws Exception {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> {}).startAll()) {
+            c.set("x", "1");
+            RaftNode leader = c.node(c.waitForLeader(10_000));
+            assertThrows(ExecutionException.class, () -> leader.read(null).get(1, TimeUnit.SECONDS), "must fail fast, not time out");
+            leader.propose(set("y", "2")).get(3, TimeUnit.SECONDS);
+            assertEquals("2", leader.read("y").get(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void singleNodeClusterElectsItselfAndServes() throws Exception {
+        try (LocalCluster c = new LocalCluster(1, dir, cfg -> {}).startAll()) {
+            RaftNode n = c.node(c.waitForLeader(5_000));
+            n.propose(set("x", "1")).get(3, TimeUnit.SECONDS);
+            assertEquals("1", n.read("x").get(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void followerRefusesReads() {
         try (LocalCluster c = new LocalCluster(3, dir, cfg -> {}).startAll()) {
             c.set("x", "1");
@@ -44,8 +64,8 @@ class ReadIndexTest {
             String old = c.waitForLeader(10_000);
             List<String> rest = c.members.keySet().stream().filter(id -> !id.equals(old)).toList();
             c.isolate(old);
+            c.setVia(rest, "x", "2");
             String fresh = c.waitForLeaderAmong(rest, 10_000);
-            c.node(fresh).propose(set("x", "2")).get(5, TimeUnit.SECONDS);
             assertEquals(RaftState.LEADER, c.node(old).getState(), "precondition: old leader hasn't noticed");
 
             Exception e = assertThrows(Exception.class, () -> c.node(old).read("x").get(5, TimeUnit.SECONDS),

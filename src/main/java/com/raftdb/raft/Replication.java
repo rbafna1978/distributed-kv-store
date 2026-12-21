@@ -24,6 +24,8 @@ public class Replication {
     private final Map<String, Long> nextIndex = new HashMap<>();
     private final Map<String, Long> matchIndex = new HashMap<>();
     private final Set<String> inFlight = new HashSet<>();
+    /** Peers whose last RPC failed: only the heartbeat retries them, not every new write. */
+    private final Set<String> unreachable = new HashSet<>();
     /** Highest read round each peer has answered in our current term. */
     private final Map<String, Long> ackedRound = new HashMap<>();
 
@@ -34,6 +36,7 @@ public class Replication {
     public void startLeader() {
         long lastLogIndex = node.getLastLogIndex();
         inFlight.clear();
+        unreachable.clear();
         ackedRound.clear();
         for (String peerId : node.getConfig().getPeerIds()) {
             ackedRound.put(peerId, 0L);
@@ -45,7 +48,7 @@ public class Replication {
     /** Send to every idle peer that is behind; with heartbeat=true, to every idle peer. */
     public void replicate(boolean heartbeat) {
         for (String peerId : node.getConfig().getPeerIds()) {
-            if (!inFlight.contains(peerId) && (heartbeat || needsSend(peerId))) {
+            if (!inFlight.contains(peerId) && (heartbeat || (needsSend(peerId) && !unreachable.contains(peerId)))) {
                 sendAppendEntries(peerId);
             }
         }
@@ -95,6 +98,7 @@ public class Replication {
                 node.lock.lock();
                 try {
                     inFlight.remove(peerId);
+                    unreachable.remove(peerId);
                     if (response.getTerm() > node.getCurrentTerm()) {
                         node.convertToFollower(response.getTerm());
                         return;
@@ -124,7 +128,8 @@ public class Replication {
             public void onError(Throwable t) {
                 node.lock.lock();
                 try {
-                    inFlight.remove(peerId); // the next heartbeat retries
+                    inFlight.remove(peerId);
+                    unreachable.add(peerId); // the next heartbeat retries
                 } finally {
                     node.lock.unlock();
                 }
@@ -156,6 +161,7 @@ public class Replication {
                 node.lock.lock();
                 try {
                     inFlight.remove(peerId);
+                    unreachable.remove(peerId);
                     if (response.getTerm() > node.getCurrentTerm()) {
                         node.convertToFollower(response.getTerm());
                         return;
@@ -176,6 +182,7 @@ public class Replication {
                 node.lock.lock();
                 try {
                     inFlight.remove(peerId);
+                    unreachable.add(peerId);
                 } finally {
                     node.lock.unlock();
                 }

@@ -273,6 +273,10 @@ public class RaftNode {
     /** Linearizable read on the leader; fails with "Not Leader" elsewhere. */
     public CompletableFuture<String> read(String key) {
         CompletableFuture<String> future = new CompletableFuture<>();
+        if (key == null) {
+            future.completeExceptionally(new IllegalArgumentException("key required"));
+            return future;
+        }
         lock.lock();
         try {
             if (state != RaftState.LEADER) {
@@ -308,11 +312,14 @@ public class RaftNode {
         });
     }
 
-    /** On losing leadership: reads can't be confirmed; writes may or may not still commit, so their outcome is unknown. */
+    /**
+     * On losing leadership: reads can't be confirmed; writes may or may not still commit, so their outcome is
+     * unknown. That must not read as "Not Leader", which tells callers the request was never proposed.
+     */
     private void failPending() {
         pendingReads.forEach(r -> r.future().completeExceptionally(new RuntimeException("Not Leader")));
         pendingReads.clear();
-        pendingWrites.values().forEach(w -> w.future().completeExceptionally(new RuntimeException("Not Leader: lost leadership, outcome unknown")));
+        pendingWrites.values().forEach(w -> w.future().completeExceptionally(new RuntimeException("Unknown outcome: lost leadership before the write committed; it may still commit")));
         pendingWrites.clear();
     }
 
