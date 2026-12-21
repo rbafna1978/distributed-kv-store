@@ -1,0 +1,222 @@
+{
+  "sequential": {
+    "writes": 500,
+    "failed": 0,
+    "set_p50_ms": 49.02,
+    "set_p99_ms": 55.95,
+    "get_p50_ms": 0.94,
+    "get_p99_ms": 1.41
+  },
+  "throughput": [
+    {
+      "threads": 1,
+      "writes_per_sec": 19.9,
+      "p50_ms": 49.91,
+      "p99_ms": 66.24
+    },
+    {
+      "threads": 4,
+      "writes_per_sec": 80.0,
+      "p50_ms": 50.03,
+      "p99_ms": 55.55
+    },
+    {
+      "threads": 16,
+      "writes_per_sec": 318.5,
+      "p50_ms": 50.06,
+      "p99_ms": 56.14
+    },
+    {
+      "threads": 64,
+      "writes_per_sec": 35.2,
+      "p50_ms": 49.93,
+      "p99_ms": 63.6
+    }
+  ],
+  "failover": [
+    {
+      "trial": 0,
+      "old_leader": "node5",
+      "new_leader": "node2",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 749
+    },
+    {
+      "trial": 1,
+      "old_leader": "node2",
+      "new_leader": "node3",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 1225
+    },
+    {
+      "trial": 2,
+      "old_leader": "node3",
+      "new_leader": null,
+      "acked_writes": 200,
+      "lost_writes": null,
+      "failover_ms": null
+    },
+    {
+      "trial": 3,
+      "old_leader": "node3",
+      "new_leader": null,
+      "acked_writes": 200,
+      "lost_writes": null,
+      "failover_ms": null
+    },
+    {
+      "trial": 4,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 5,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 6,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 7,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 8,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 9,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 10,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 11,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 12,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 13,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 14,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 15,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 16,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 17,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 18,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    },
+    {
+      "trial": 19,
+      "old_leader": null,
+      "new_leader": null,
+      "acked_writes": 0,
+      "lost_writes": null,
+      "failover_ms": null,
+      "note": "no leader before the kill"
+    }
+  ],
+  "failover_summary": {
+    "trials": 20,
+    "trials_without_new_leader": 18,
+    "failover_p50_ms": 987.0,
+    "failover_max_ms": 1225,
+    "acked_writes_checked": 400,
+    "lost_writes": 0
+  }
+}

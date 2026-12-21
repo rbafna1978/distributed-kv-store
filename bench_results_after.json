@@ -1,0 +1,206 @@
+{
+  "sequential": {
+    "writes": 500,
+    "failed": 0,
+    "set_p50_ms": 16.0,
+    "set_p99_ms": 20.33,
+    "get_p50_ms": 0.94,
+    "get_p99_ms": 2.71
+  },
+  "throughput": [
+    {
+      "threads": 1,
+      "writes_per_sec": 64.5,
+      "p50_ms": 15.82,
+      "p99_ms": 21.33
+    },
+    {
+      "threads": 4,
+      "writes_per_sec": 109.7,
+      "p50_ms": 36.77,
+      "p99_ms": 48.02
+    },
+    {
+      "threads": 16,
+      "writes_per_sec": 198.0,
+      "p50_ms": 81.02,
+      "p99_ms": 105.27
+    },
+    {
+      "threads": 64,
+      "writes_per_sec": 234.5,
+      "p50_ms": 275.79,
+      "p99_ms": 440.37
+    }
+  ],
+  "failover": [
+    {
+      "trial": 0,
+      "old_leader": "node3",
+      "new_leader": "node2",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 1463
+    },
+    {
+      "trial": 1,
+      "old_leader": "node2",
+      "new_leader": "node4",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 631
+    },
+    {
+      "trial": 2,
+      "old_leader": "node4",
+      "new_leader": "node3",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 671
+    },
+    {
+      "trial": 3,
+      "old_leader": "node3",
+      "new_leader": "node2",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 801
+    },
+    {
+      "trial": 4,
+      "old_leader": "node2",
+      "new_leader": "node5",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 1395
+    },
+    {
+      "trial": 5,
+      "old_leader": "node5",
+      "new_leader": "node1",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 692
+    },
+    {
+      "trial": 6,
+      "old_leader": "node1",
+      "new_leader": "node5",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 777
+    },
+    {
+      "trial": 7,
+      "old_leader": "node5",
+      "new_leader": "node1",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 647
+    },
+    {
+      "trial": 8,
+      "old_leader": "node1",
+      "new_leader": "node5",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 636
+    },
+    {
+      "trial": 9,
+      "old_leader": "node5",
+      "new_leader": "node4",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 1759
+    },
+    {
+      "trial": 10,
+      "old_leader": "node4",
+      "new_leader": "node3",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 815
+    },
+    {
+      "trial": 11,
+      "old_leader": "node3",
+      "new_leader": "node2",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 565
+    },
+    {
+      "trial": 12,
+      "old_leader": "node2",
+      "new_leader": "node1",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 2361
+    },
+    {
+      "trial": 13,
+      "old_leader": "node1",
+      "new_leader": "node5",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 1299
+    },
+    {
+      "trial": 14,
+      "old_leader": "node5",
+      "new_leader": "node3",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 646
+    },
+    {
+      "trial": 15,
+      "old_leader": "node3",
+      "new_leader": "node1",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 652
+    },
+    {
+      "trial": 16,
+      "old_leader": "node1",
+      "new_leader": "node2",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 617
+    },
+    {
+      "trial": 17,
+      "old_leader": "node2",
+      "new_leader": "node4",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 653
+    },
+    {
+      "trial": 18,
+      "old_leader": "node4",
+      "new_leader": "node3",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 716
+    },
+    {
+      "trial": 19,
+      "old_leader": "node3",
+      "new_leader": "node4",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 689
+    }
+  ],
+  "failover_summary": {
+    "trials": 20,
+    "trials_without_new_leader": 0,
+    "failover_p50_ms": 690.5,
+    "failover_max_ms": 2361,
+    "acked_writes_checked": 4000,
+    "lost_writes": 0
+  }
+}
