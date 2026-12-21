@@ -30,8 +30,17 @@ public class RaftNode {
     private RaftState state = RaftState.FOLLOWER;
     private String leaderId = null;
 
-    // Client Pending Requests (Index -> Future)
-    private final Map<Long, CompletableFuture<Boolean>> pendingRequests = new ConcurrentHashMap<>();
+    // Client writes waiting to commit, by log index. The term tells us whether the entry that finally commits
+    // at that index is still ours: a new leader may have overwritten it.
+    private record PendingWrite(long term, CompletableFuture<Boolean> future) {}
+    private final Map<Long, PendingWrite> pendingWrites = new ConcurrentHashMap<>();
+
+    // ReadIndex (Raft thesis §6.4): a read waits for a heartbeat round started after it to reach a majority,
+    // proving we were still leader, and for the state machine to reach the commit index seen at arrival.
+    private record PendingRead(long round, long readIndex, String key, CompletableFuture<String> future) {}
+    private final List<PendingRead> pendingReads = new ArrayList<>();
+    private long readRound = 0;
+    private long noopIndex = 0;
 
     // Components
     private final Election election;
@@ -250,7 +259,9 @@ public class RaftNode {
             
             persistentState.append(List.of(entry));
             
-            pendingRequests.put(index, future);
+            pendingWrites.put(index, new PendingWrite(getCurrentTerm(), future));
+            future.orTimeout(config.requestTimeoutMs, TimeUnit.MILLISECONDS)
+                  .whenComplete((ok, ex) -> pendingWrites.remove(index));
             replication.replicate(false);
             replication.updateCommitIndex(); // a single-node cluster commits on its own
         } finally {
@@ -259,11 +270,58 @@ public class RaftNode {
         return future;
     }
 
+    /** Linearizable read on the leader; fails with "Not Leader" elsewhere. */
+    public CompletableFuture<String> read(String key) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        lock.lock();
+        try {
+            if (state != RaftState.LEADER) {
+                future.completeExceptionally(new RuntimeException("Not Leader"));
+                return future;
+            }
+            // Until our NOOP commits we don't know the full commit index; the NOOP's index is a safe bound.
+            LogEntry atCommit = getLogEntry(commitIndex);
+            long readIndex = atCommit != null && atCommit.getTerm() == getCurrentTerm() ? commitIndex : Math.max(commitIndex, noopIndex);
+            pendingReads.add(new PendingRead(++readRound, readIndex, key, future));
+            future.orTimeout(config.requestTimeoutMs, TimeUnit.MILLISECONDS);
+            replication.replicate(false);
+            checkReads();
+        } finally {
+            lock.unlock();
+        }
+        return future;
+    }
+
+    long getReadRound() { return readRound; }
+
+    /** Completes reads whose round a majority acknowledged and whose index is applied. Lock held. */
+    void checkReads() {
+        if (pendingReads.isEmpty()) return;
+        int majority = (config.getPeerIds().size() + 1) / 2 + 1;
+        pendingReads.removeIf(r -> {
+            if (r.future().isDone()) return true;
+            if (replication.acksFor(r.round()) + 1 >= majority && lastApplied >= r.readIndex()) {
+                r.future().complete(kvStore.get(r.key()));
+                return true;
+            }
+            return false;
+        });
+    }
+
+    /** On losing leadership: reads can't be confirmed; writes may or may not still commit, so their outcome is unknown. */
+    private void failPending() {
+        pendingReads.forEach(r -> r.future().completeExceptionally(new RuntimeException("Not Leader")));
+        pendingReads.clear();
+        pendingWrites.values().forEach(w -> w.future().completeExceptionally(new RuntimeException("Not Leader: lost leadership, outcome unknown")));
+        pendingWrites.clear();
+    }
+
     // --- State Transitions ---
 
     public void convertToFollower(long term) {
         long oldTerm = getCurrentTerm();
         state = RaftState.FOLLOWER;
+        failPending();
         if (term > oldTerm) {
             // A vote is only ever cleared by moving to a new term; clearing it within a term allows two votes.
             persistentState.setTermAndVote(term, null);
@@ -300,6 +358,10 @@ public class RaftNode {
         if (electionTimer != null) electionTimer.cancel(false);
         
         replication.startLeader();
+        noopIndex = getLastLogIndex() + 1;
+        persistentState.append(List.of(LogEntry.newBuilder().setTerm(getCurrentTerm()).setIndex(noopIndex)
+                .setCommand(Command.newBuilder().setOperation(Command.Operation.NOOP)).build()));
+        replication.updateCommitIndex(); // single-node cluster
         startHeartbeatTimer();
     }
 
@@ -362,11 +424,13 @@ public class RaftNode {
                 logger.debug("Applied index " + lastApplied + ": " + cmd.getOperation() + " " + cmd.getKey());
             }
 
-            CompletableFuture<Boolean> future = pendingRequests.remove(lastApplied);
-            if (future != null) {
-                future.complete(true);
+            PendingWrite w = pendingWrites.remove(lastApplied);
+            if (w != null) {
+                if (w.term() == entry.getTerm()) w.future().complete(true);
+                else w.future().completeExceptionally(new RuntimeException("Not Leader: entry overwritten by a newer leader"));
             }
         }
+        checkReads();
         if (lastApplied - persistentState.getSnapshotIndex() >= config.snapshotThreshold) {
             // ponytail: snapshot taken synchronously under the lock; O(state size) pause. Copy-on-write state if it hurts.
             persistentState.saveSnapshot(lastApplied, getLogEntry(lastApplied).getTerm(), kvStore.snapshot());

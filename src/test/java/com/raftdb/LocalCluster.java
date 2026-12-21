@@ -63,6 +63,32 @@ public class LocalCluster implements AutoCloseable {
     }
 
     public RaftNode node(String id) { return nodes.get(id); }
+
+    /** Cut every link between the given nodes and the rest, in both directions. */
+    public void isolate(String... ids) {
+        Set<String> side = Set.of(ids);
+        for (var e : clients.entrySet()) {
+            for (String other : members.keySet()) {
+                if (side.contains(e.getKey()) != side.contains(other)) e.getValue().blocked.add(other);
+            }
+        }
+    }
+
+    public void heal() {
+        clients.values().forEach(c -> c.blocked.clear());
+    }
+
+    public String waitForLeaderAmong(Collection<String> ids, long timeoutMs) {
+        long end = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < end) {
+            for (String id : ids) {
+                RaftNode n = nodes.get(id);
+                if (n != null && n.getState() == RaftState.LEADER) return id;
+            }
+            sleep(10);
+        }
+        throw new AssertionError("no leader among " + ids);
+    }
     public Collection<RaftNode> running() { return nodes.values(); }
 
     public String waitForLeader(long timeoutMs) {
@@ -76,14 +102,19 @@ public class LocalCluster implements AutoCloseable {
 
     /** SET through whichever node is leader, retrying across leader changes (SET is idempotent). */
     public void set(String key, String value) {
+        setVia(nodes.keySet(), key, value);
+    }
+
+    /** As set, but only through a leader among the given nodes (e.g. the majority side of a partition). */
+    public void setVia(Collection<String> ids, String key, String value) {
         long end = System.currentTimeMillis() + 15_000;
         while (true) {
             try {
-                node(waitForLeader(5_000)).propose(com.raftdb.proto.Command.newBuilder()
+                node(waitForLeaderAmong(List.copyOf(ids), 5_000)).propose(com.raftdb.proto.Command.newBuilder()
                         .setOperation(com.raftdb.proto.Command.Operation.SET).setKey(key).setValue(value).build())
                         .get(3, java.util.concurrent.TimeUnit.SECONDS);
                 return;
-            } catch (Exception e) {
+            } catch (Exception | AssertionError e) { // AssertionError: no leader yet
                 if (System.currentTimeMillis() > end) throw new AssertionError("write " + key + " never succeeded", e);
                 sleep(20);
             }

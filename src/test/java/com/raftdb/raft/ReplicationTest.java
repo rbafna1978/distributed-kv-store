@@ -30,4 +30,37 @@ class ReplicationTest {
             assertEquals("v4", leader.getKvStore().get("k4"));
         }
     }
+
+    /** A deposed leader's uncommitted write is overwritten by the new leader; it must never be reported as success. */
+    @Test
+    void overwrittenWriteIsNotAcknowledged() throws Exception {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> cfg.requestTimeoutMs = 60_000).startAll()) {
+            c.set("warmup", "1");
+            String old = c.waitForLeader(10_000);
+            java.util.List<String> rest = c.members.keySet().stream().filter(id -> !id.equals(old)).toList();
+            c.isolate(old);
+            java.util.concurrent.CompletableFuture<Boolean> lost = c.node(old).propose(set("x", "lost"));
+            c.setVia(rest, "y", "1");
+            c.heal();
+            String fresh = c.waitForLeaderAmong(rest, 10_000);
+            // The old leader steps down, adopts the new leader's log (overwriting x) and applies past x's index.
+            long t0 = System.currentTimeMillis();
+            while (c.node(old).getLastApplied() < c.node(fresh).getCommitIndex() && System.currentTimeMillis() - t0 < 5000) LocalCluster.sleep(5);
+            assertNull(c.node(fresh).read("x").get(3, TimeUnit.SECONDS), "x was never committed");
+            java.util.concurrent.ExecutionException e = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> lost.get(1, TimeUnit.SECONDS), "write that was overwritten must fail, not succeed");
+        }
+    }
+
+    @Test
+    void writeThatCannotCommitTimesOut() {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> cfg.requestTimeoutMs = 500).startAll()) {
+            c.set("warmup", "1");
+            String old = c.waitForLeader(10_000);
+            c.isolate(old);
+            long t0 = System.currentTimeMillis();
+            assertThrows(Exception.class, () -> c.node(old).propose(set("x", "1")).get(5, TimeUnit.SECONDS));
+            assertTrue(System.currentTimeMillis() - t0 < 2000, "server should time the write out after ~500ms");
+        }
+    }
 }

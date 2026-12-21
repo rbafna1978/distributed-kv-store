@@ -44,4 +44,23 @@ class RestartTest {
             for (int i = 0; i < 20; i++) assertEquals("v" + i, newLeader.getKvStore().get("k" + i));
         }
     }
+
+    /** gRPC backs off reconnects to a dead peer for seconds; the leader must not wait that out once the peer is back. */
+    @Test
+    void leaderReachesRestartedFollowerPromptlyAfterLongOutage() {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> cfg.electionTimeoutMs = 3000).startAll()) {
+            c.set("a", "1");
+            String leaderId = c.waitForLeader(10_000);
+            String f = c.members.keySet().stream().filter(id -> !id.equals(leaderId)).findFirst().get();
+            c.stop(f);
+            LocalCluster.sleep(4000); // long enough for several reconnect backoff rounds
+            c.set("b", "2");
+            long target = c.node(leaderId).getCommitIndex();
+            long t0 = System.currentTimeMillis();
+            RaftNode r = c.start(f);
+            while (r.getCommitIndex() < target && System.currentTimeMillis() - t0 < 3000) LocalCluster.sleep(5);
+            long ms = System.currentTimeMillis() - t0;
+            assertTrue(ms < 1000, "follower caught up after " + ms + "ms (heartbeat is 50ms)");
+        }
+    }
 }

@@ -24,6 +24,8 @@ public class Replication {
     private final Map<String, Long> nextIndex = new HashMap<>();
     private final Map<String, Long> matchIndex = new HashMap<>();
     private final Set<String> inFlight = new HashSet<>();
+    /** Highest read round each peer has answered in our current term. */
+    private final Map<String, Long> ackedRound = new HashMap<>();
 
     public Replication(RaftNode node) {
         this.node = node;
@@ -32,7 +34,9 @@ public class Replication {
     public void startLeader() {
         long lastLogIndex = node.getLastLogIndex();
         inFlight.clear();
+        ackedRound.clear();
         for (String peerId : node.getConfig().getPeerIds()) {
+            ackedRound.put(peerId, 0L);
             nextIndex.put(peerId, lastLogIndex + 1);
             matchIndex.put(peerId, 0L);
         }
@@ -41,7 +45,7 @@ public class Replication {
     /** Send to every idle peer that is behind; with heartbeat=true, to every idle peer. */
     public void replicate(boolean heartbeat) {
         for (String peerId : node.getConfig().getPeerIds()) {
-            if (!inFlight.contains(peerId) && (heartbeat || behind(peerId))) {
+            if (!inFlight.contains(peerId) && (heartbeat || needsSend(peerId))) {
                 sendAppendEntries(peerId);
             }
         }
@@ -49,6 +53,18 @@ public class Replication {
 
     private boolean behind(String peerId) {
         return nextIndex.get(peerId) <= node.getLastLogIndex();
+    }
+
+    /** Behind on entries, or hasn't yet answered a request sent after the newest pending read. */
+    private boolean needsSend(String peerId) {
+        return behind(peerId) || ackedRound.get(peerId) < node.getReadRound();
+    }
+
+    /** Peers that answered, in our term, a request sent at or after the given read round. */
+    int acksFor(long round) {
+        int n = 0;
+        for (long r : ackedRound.values()) if (r >= round) n++;
+        return n;
     }
 
     private void sendAppendEntries(String peerId) {
@@ -70,6 +86,7 @@ public class Replication {
                 .addAllEntries(entries)
                 .setLeaderCommit(node.getCommitIndex())
                 .build();
+        long round = node.getReadRound();
 
         inFlight.add(peerId);
         node.getRaftClient().appendEntries(peerId, request, new StreamObserver<>() {
@@ -85,6 +102,8 @@ public class Replication {
                     if (node.getState() != RaftState.LEADER || node.getCurrentTerm() != request.getTerm()) {
                         return;
                     }
+                    // Any reply in our term means this peer still accepted us as leader when it answered.
+                    if (round > ackedRound.get(peerId)) ackedRound.put(peerId, round);
                     if (response.getSuccess()) {
                         long newMatch = request.getPrevLogIndex() + request.getEntriesCount();
                         if (newMatch > matchIndex.get(peerId)) matchIndex.put(peerId, newMatch);
@@ -94,7 +113,8 @@ public class Replication {
                         nextIndex.put(peerId, nextIndexAfterReject(response.getConflictTerm(), response.getConflictIndex(),
                                 Replication.this::termAt, node.getLastLogIndex()));
                     }
-                    if (behind(peerId)) sendAppendEntries(peerId);
+                    node.checkReads();
+                    if (needsSend(peerId)) sendAppendEntries(peerId);
                 } finally {
                     node.lock.unlock();
                 }
@@ -145,7 +165,7 @@ public class Replication {
                     if (idx > matchIndex.get(peerId)) matchIndex.put(peerId, idx);
                     nextIndex.put(peerId, Math.max(nextIndex.get(peerId), idx + 1));
                     updateCommitIndex();
-                    if (behind(peerId)) sendAppendEntries(peerId);
+                    if (needsSend(peerId)) sendAppendEntries(peerId);
                 } finally {
                     node.lock.unlock();
                 }

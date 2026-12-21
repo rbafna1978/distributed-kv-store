@@ -30,6 +30,7 @@ message Command {
     SET = 0;
     GET = 1;
     DELETE = 2;
+    NOOP = 3;   // appended by a new leader so it can commit an entry of its own term
   }
   Operation operation = 1;
   string key = 2;
