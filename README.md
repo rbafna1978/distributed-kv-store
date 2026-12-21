@@ -30,16 +30,18 @@ produces, and clusters other than 5 nodes on one machine (plus 1- and 3-node in-
 `bench.py` starts 5 local node processes on one machine (Apple M5, macOS, JDK 27 running Java 17 bytecode),
 measures over HTTP, then kills the leader with SIGKILL 20 times. "Before" is the original code (commit `f364890`),
 "after" is this branch. Raw results: `bench_results_before_run1.json`, `bench_results_before_run2.json`,
-`bench_results_after.json`. One run each, so treat small differences as noise.
+`bench_results_after.json`. The table below is generated from those files by `scripts/bench_table.py`. One run of
+each build per column, so treat small differences as noise.
 
-| Metric | Before, run 1 ¹ | Before, run 2 | After |
+<!-- bench-table:start -->
+| Metric | Before, run 1 ¹ | Before, run 2 ¹ | After |
 |---|---|---|---|
 | SET p50 (ms), 1 client, sequential | 49.08 | 49.02 | 16.0 |
 | SET p99 (ms), 1 client, sequential | 54.92 | 55.95 | 20.33 |
 | GET p50 (ms), 1 client, sequential | 0.89 | 0.94 | 0.94 |
 | GET p99 (ms), 1 client, sequential | 1.81 | 1.41 | 2.71 |
-| writes/sec, 1 clients | 20.0 | 19.9 | 64.5 |
-| SET p50 / p99 (ms), 1 clients | 49.98 / 54.66 | 49.91 / 66.24 | 15.82 / 21.33 |
+| writes/sec, 1 client | 20.0 | 19.9 | 64.5 |
+| SET p50 / p99 (ms), 1 client | 49.98 / 54.66 | 49.91 / 66.24 | 15.82 / 21.33 |
 | writes/sec, 4 clients | 80.0 | 80.0 | 109.7 |
 | SET p50 / p99 (ms), 4 clients | 50.02 / 56.39 | 50.03 / 55.55 | 36.77 / 48.02 |
 | writes/sec, 16 clients | 320.0 | 318.5 | 198.0 |
@@ -47,14 +49,13 @@ measures over HTTP, then kills the leader with SIGKILL 20 times. "Before" is the
 | writes/sec, 64 clients | 1277.0 | 35.2 | 234.5 |
 | SET p50 / p99 (ms), 64 clients | 49.89 / 58.89 | 49.93 / 63.6 | 275.79 / 440.37 |
 | Leader-kill trials that got a new leader within 60 s | 2 of 20 | 2 of 20 | 20 of 20 |
-| Failover time p50 / max (ms) ² | 715.5 / 840 | 987.0 / 1225 | 690.5 / 2361 |
+| Failover time p50 / min / max (ms) ² | 715.5 / 591 / 840 | 987.0 / 749 / 1225 | 690.5 / 565 / 2361 |
 | Lost acknowledged writes / writes checked ³ | 0 / 400 | 0 / 400 | 0 / 4000 |
 
-¹ Run 1 of the original build overlapped with this branch's unit tests running on the same machine. Run 2 had the
-machine to itself. Both runs are shown because they disagree at 64 clients (see below).
-² Time from the SIGKILL until some node accepts a write (HTTP 200), polling every node.
-³ Before each kill, 200 keys are written and acknowledged; after failover, each is read from the new leader. Trials
-with no new leader aren't checked, which is why the "before" columns cover only 400 writes.
+¹ **The old build was unstable; both of its runs are shown, not just the worse one.** At 64 clients the quiet run 2 reached 35.2 writes/s because commits stalled for roughly 5 minutes, while run 1 on the same code reached 1277.0 writes/s (and an earlier 5-trial run, `bench_results_original_5trials.json`, reached 1279.1). In both 20-trial runs it got a new committing leader after only the first 2 leader kills; in every later trial no node accepted a write within 60 s (run 2's logs show a leader existed but could not commit). Run 1 overlapped with this branch's unit tests on the same machine; run 2 had the machine to itself.
+² Time from the SIGKILL until some node accepts a write (HTTP 200), polling every node. Only trials that got a new leader are counted.
+³ Before each kill, 200 keys are written and acknowledged; after failover, each is read from the new leader. Trials with no new leader aren't checked, which is why the "before" columns cover fewer writes.
+<!-- bench-table:end -->
 
 What the numbers show:
 - **Latency.** The original code replicated only on the 50 ms heartbeat, so every write took about 50 ms. Now a
@@ -71,7 +72,7 @@ What the numbers show:
   empty log, and an empty follower caught up one entry per 50 ms heartbeat. Once a majority needed such a node, nothing
   could commit until it caught up. Run 2's leader had applied index 14366, which at one entry per 50 ms is about
   12 minutes. This branch got a new
-  leader in all 20 trials, with p50 690.5 ms and max 2361 ms, and lost none of the 4000 checked writes.
+  leader in all 20 trials, with p50 690.5 ms and a range of 565 to 2361 ms, and lost none of the 4000 checked writes.
 
 ## Quick start
 
@@ -116,8 +117,8 @@ curl -i -X POST localhost:9001/api/set -d '{"key":"name","value":"raft"}'
 # {"error":"Not Leader","leader":"node3"}
 ```
 
-Kill the leader (Ctrl+C or `kill -9`) and another node reports `"state":"LEADER"`; in the benchmark that took
-690.5 ms at the median and at most 2361 ms.
+Kill the leader (Ctrl+C or `kill -9`) and another node reports `"state":"LEADER"`; in the benchmark's 20 leader
+kills that took 690.5 ms at the median, ranging from 565 to 2361 ms.
 Restart the killed node and it rejoins with its log.
 
 ### Docker Compose
