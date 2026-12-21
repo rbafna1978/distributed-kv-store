@@ -84,12 +84,8 @@ public class Replication {
                         nextIndex.put(peerId, Math.max(nextIndex.get(peerId), newMatch + 1));
                         updateCommitIndex();
                     } else {
-                        long currentNext = nextIndex.get(peerId);
-                        if (response.getMatchIndex() > 0) {
-                            nextIndex.put(peerId, response.getMatchIndex() + 1);
-                        } else {
-                            nextIndex.put(peerId, Math.max(1, currentNext - 1));
-                        }
+                        nextIndex.put(peerId, nextIndexAfterReject(response.getConflictTerm(), response.getConflictIndex(),
+                                i -> node.getLogEntry(i).getTerm(), node.getLastLogIndex()));
                     }
                     if (behind(peerId)) sendAppendEntries(peerId);
                 } finally {
@@ -111,6 +107,24 @@ public class Replication {
             public void onCompleted() {
             }
         });
+    }
+
+    /**
+     * Where to resume after a follower rejected AppendEntries: just past our last entry of the follower's
+     * conflicting term if we have that term, else the first index the follower holds of it. Always inside our log.
+     */
+    static long nextIndexAfterReject(long conflictTerm, long conflictIndex, java.util.function.LongUnaryOperator termAt, long lastIndex) {
+        long next = conflictIndex;
+        if (conflictTerm > 0) {
+            // Terms only grow along the log, so scan back until we pass conflictTerm.
+            for (long i = lastIndex; i > 0 && termAt.applyAsLong(i) >= conflictTerm; i--) {
+                if (termAt.applyAsLong(i) == conflictTerm) {
+                    next = i + 1;
+                    break;
+                }
+            }
+        }
+        return Math.max(1, Math.min(next, lastIndex + 1));
     }
 
     /** Commit the highest index stored on a majority whose entry is from the current term (Raft §5.4.2). */

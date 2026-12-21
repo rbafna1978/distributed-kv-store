@@ -67,5 +67,9 @@ message AppendEntriesRequest {
 message AppendEntriesResponse {
   int64 term = 1;
   bool success = 2;
-  int64 matchIndex = 3; // Optimization for fast backtracking
+  reserved 3;
+  // On rejection (Raft 5.3 optimisation): the term of the follower's entry at prevLogIndex (0 if it has none)
+  // and the first index the follower holds with that term (or its last index + 1 when its log is too short).
+  int64 conflictTerm = 4;
+  int64 conflictIndex = 5;
 }

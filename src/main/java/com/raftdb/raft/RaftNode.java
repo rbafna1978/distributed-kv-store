@@ -149,8 +149,14 @@ public class RaftNode {
 
             // Log consistency check
             LogEntry prevEntry = getLogEntry(request.getPrevLogIndex());
-            if (prevEntry == null || prevEntry.getTerm() != request.getPrevLogTerm()) {
-                return response.setSuccess(false).setMatchIndex(getLastLogIndex()).build(); 
+            if (prevEntry == null) {
+                return response.setSuccess(false).setConflictTerm(0).setConflictIndex(getLastLogIndex() + 1).build();
+            }
+            if (prevEntry.getTerm() != request.getPrevLogTerm()) {
+                long conflictTerm = prevEntry.getTerm();
+                long first = prevEntry.getIndex();
+                while (first > 1 && getLogEntry(first - 1).getTerm() == conflictTerm) first--;
+                return response.setSuccess(false).setConflictTerm(conflictTerm).setConflictIndex(first).build();
             }
 
             // Append new entries
@@ -167,11 +173,13 @@ public class RaftNode {
             persistentState.append(incoming.subList(i, incoming.size())); // durable before we reply
 
             // Update commit index
-            if (request.getLeaderCommit() > commitIndex) {
-                setCommitIndex(Math.min(request.getLeaderCommit(), getLastLogIndex()));
+            // Only entries this request verified are known to match the leader; anything past them may be stale.
+            long lastNew = request.getPrevLogIndex() + incoming.size();
+            if (request.getLeaderCommit() > commitIndex && lastNew > commitIndex) {
+                setCommitIndex(Math.min(request.getLeaderCommit(), lastNew));
             }
 
-            return response.setSuccess(true).setMatchIndex(getLastLogIndex()).build();
+            return response.setSuccess(true).build();
 
         } finally {
             lock.unlock();
