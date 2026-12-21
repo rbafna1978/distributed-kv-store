@@ -51,9 +51,9 @@ public class Replication {
     private void sendAppendEntries(String peerId) {
         long next = nextIndex.get(peerId);
         long prevLogIndex = next - 1;
-        LogEntry prevEntry = node.getLogEntry((int) prevLogIndex);
+        LogEntry prevEntry = node.getLogEntry(prevLogIndex);
         long prevLogTerm = (prevEntry != null) ? prevEntry.getTerm() : 0;
-        List<LogEntry> entries = node.getLogEntries((int) next);
+        List<LogEntry> entries = node.getLogEntries(next);
 
         AppendEntriesRequest request = AppendEntriesRequest.newBuilder()
                 .setTerm(node.getCurrentTerm())
@@ -118,7 +118,7 @@ public class Replication {
         long n = node.getLastLogIndex();
         int total = node.getConfig().getPeerIds().size() + 1;
         while (n > node.getCommitIndex()) {
-            if (node.getLogEntry((int) n).getTerm() == node.getCurrentTerm()) {
+            if (node.getLogEntry(n).getTerm() == node.getCurrentTerm()) {
                 int count = 1; // self
                 for (Long match : matchIndex.values()) {
                     if (match >= n) count++;

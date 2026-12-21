@@ -73,6 +73,22 @@ public class LocalCluster implements AutoCloseable {
         throw new AssertionError("no leader within " + timeoutMs + "ms");
     }
 
+    /** SET through whichever node is leader, retrying across leader changes (SET is idempotent). */
+    public void set(String key, String value) {
+        long end = System.currentTimeMillis() + 15_000;
+        while (true) {
+            try {
+                node(waitForLeader(5_000)).propose(com.raftdb.proto.Command.newBuilder()
+                        .setOperation(com.raftdb.proto.Command.Operation.SET).setKey(key).setValue(value).build())
+                        .get(3, java.util.concurrent.TimeUnit.SECONDS);
+                return;
+            } catch (Exception e) {
+                if (System.currentTimeMillis() > end) throw new AssertionError("write " + key + " never succeeded", e);
+                sleep(20);
+            }
+        }
+    }
+
     public static void sleep(long ms) {
         try { Thread.sleep(ms); } catch (InterruptedException e) { throw new RuntimeException(e); }
     }

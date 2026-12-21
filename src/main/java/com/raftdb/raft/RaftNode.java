@@ -47,7 +47,7 @@ public class RaftNode {
         this.kvStore = kvStore;
         this.raftClient = raftClient;
         this.logger = new Logger(RaftNode.class, config.getNodeId());
-        this.persistentState = new PersistentState();
+        this.persistentState = new PersistentState(config.getDataDir());
         
         this.election = new Election(this);
         this.replication = new Replication(this);
@@ -60,7 +60,6 @@ public class RaftNode {
 
     // --- State Accessors ---
     public long getCurrentTerm() { return persistentState.getCurrentTerm(); }
-    public void setCurrentTerm(long term) { persistentState.setCurrentTerm(term); }
     public String getVotedFor() { return persistentState.getVotedFor(); }
     public RaftState getState() { return state; }
     public String getLeaderId() { return leaderId; }
@@ -70,18 +69,10 @@ public class RaftNode {
     public KVStore getKvStore() { return kvStore; }
 
     // --- Log Access ---
-    public LogEntry getLogEntry(int index) {
-        synchronized (persistentState) {
-            if (index < 0 || index >= persistentState.getLog().size()) return null;
-            return persistentState.getLog().get(index);
-        }
-    }
+    public LogEntry getLogEntry(long index) { return persistentState.getEntry(index); }
 
-    public List<LogEntry> getLogEntries(int fromIndex) {
-        synchronized (persistentState) {
-            if (fromIndex >= persistentState.getLog().size()) return Collections.emptyList();
-            return new ArrayList<>(persistentState.getLog().subList(fromIndex, persistentState.getLog().size()));
-        }
+    public List<LogEntry> getLogEntries(long fromIndex) {
+        return persistentState.getEntries(fromIndex, config.maxEntriesPerAppend);
     }
 
     public long getLastLogIndex() { return persistentState.getLastLogIndex(); }
@@ -108,7 +99,7 @@ public class RaftNode {
                 if ((currentVotedFor == null || currentVotedFor.equals(request.getCandidateId())) &&
                     isLogUpToDate(request.getLastLogIndex(), request.getLastLogTerm())) {
                     voteGranted = true;
-                    persistentState.setVotedFor(request.getCandidateId());
+                    persistentState.setTermAndVote(getCurrentTerm(), request.getCandidateId());
                     resetElectionTimer();
                 }
             }
@@ -157,30 +148,23 @@ public class RaftNode {
             resetElectionTimer();
 
             // Log consistency check
-            LogEntry prevEntry = getLogEntry((int)request.getPrevLogIndex());
+            LogEntry prevEntry = getLogEntry(request.getPrevLogIndex());
             if (prevEntry == null || prevEntry.getTerm() != request.getPrevLogTerm()) {
                 return response.setSuccess(false).setMatchIndex(getLastLogIndex()).build(); 
             }
 
             // Append new entries
-            synchronized (persistentState) {
-                List<LogEntry> currentLog = persistentState.getLog();
-                int index = (int)request.getPrevLogIndex();
-                for (LogEntry entry : request.getEntriesList()) {
-                    index++;
-                    if (index < currentLog.size()) {
-                        if (currentLog.get(index).getTerm() != entry.getTerm()) {
-                            // Conflict, remove this and all following
-                            while (currentLog.size() > index) {
-                                currentLog.remove(currentLog.size() - 1);
-                            }
-                            currentLog.add(entry);
-                        }
-                    } else {
-                        currentLog.add(entry);
-                    }
+            List<LogEntry> incoming = request.getEntriesList();
+            int i = 0;
+            for (; i < incoming.size(); i++) {
+                LogEntry mine = getLogEntry(incoming.get(i).getIndex());
+                if (mine == null) break;
+                if (mine.getTerm() != incoming.get(i).getTerm()) {
+                    persistentState.truncateFrom(mine.getIndex()); // conflict: drop it and everything after
+                    break;
                 }
             }
+            persistentState.append(incoming.subList(i, incoming.size())); // durable before we reply
 
             // Update commit index
             if (request.getLeaderCommit() > commitIndex) {
@@ -212,9 +196,7 @@ public class RaftNode {
                     .setCommand(command)
                     .build();
             
-            synchronized (persistentState) {
-                persistentState.getLog().add(entry);
-            }
+            persistentState.append(List.of(entry));
             
             pendingRequests.put(index, future);
             replication.replicate(false);
@@ -232,8 +214,7 @@ public class RaftNode {
         state = RaftState.FOLLOWER;
         if (term > oldTerm) {
             // A vote is only ever cleared by moving to a new term; clearing it within a term allows two votes.
-            setCurrentTerm(term);
-            persistentState.setVotedFor(null);
+            persistentState.setTermAndVote(term, null);
             leaderId = null;
         }
         if (oldTerm != term) logger.info("Converting to FOLLOWER. Term: " + oldTerm + " -> " + term);
@@ -246,8 +227,7 @@ public class RaftNode {
         lock.lock();
         try {
             state = RaftState.CANDIDATE;
-            setCurrentTerm(getCurrentTerm() + 1);
-            persistentState.setVotedFor(config.getNodeId());
+            persistentState.setTermAndVote(getCurrentTerm() + 1, config.getNodeId());
             leaderId = null;
             logger.info("Converting to CANDIDATE. New Term: " + getCurrentTerm());
             
@@ -317,7 +297,7 @@ public class RaftNode {
     private void applyLog() {
         while (commitIndex > lastApplied) {
             lastApplied++;
-            LogEntry entry = getLogEntry((int)lastApplied);
+            LogEntry entry = getLogEntry(lastApplied);
             if (entry == null) continue;
             
             Command cmd = entry.getCommand();
@@ -339,5 +319,11 @@ public class RaftNode {
 
     public void stop() {
         scheduler.shutdownNow();
+        lock.lock();
+        try {
+            persistentState.close();
+        } finally {
+            lock.unlock();
+        }
     }
 }
