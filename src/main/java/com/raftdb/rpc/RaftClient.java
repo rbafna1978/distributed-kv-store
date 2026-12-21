@@ -28,10 +28,10 @@ public class RaftClient {
 
     private void initializeChannels() {
         for (String peerId : config.getPeerIds()) {
-            int port = config.getPeerPort(peerId);
-            logger.info("Creating channel to " + peerId + " at 127.0.0.1:" + port);
+            Config.Member m = config.getMember(peerId);
+            logger.info("Creating channel to " + peerId + " at " + m.host() + ":" + m.raftPort());
             ManagedChannel channel = io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
-                    .forAddress(new java.net.InetSocketAddress("127.0.0.1", port))
+                    .forAddress(m.host(), m.raftPort())
                     .usePlaintext()
                     .build();
             channels.put(peerId, channel);

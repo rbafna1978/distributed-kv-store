@@ -1,48 +1,54 @@
 package com.raftdb.config;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 public class Config {
-    // Static configuration for the 5-node cluster demo
-    public static final Map<String, Integer> CLUSTER = new HashMap<>();
-    static {
-        CLUSTER.put("node1", 8001);
-        CLUSTER.put("node2", 8002);
-        CLUSTER.put("node3", 8003);
-        CLUSTER.put("node4", 8004);
-        CLUSTER.put("node5", 8005);
-    }
+    /** One cluster member: where its Raft/client gRPC port and its HTTP port listen. */
+    public record Member(String host, int raftPort, int httpPort) {}
 
     private final String nodeId;
-    private final int port;
+    private final Map<String, Member> members;
     private final List<String> peerIds;
+    private final Path dataDir;
 
-    public Config(String nodeId) {
-        if (!CLUSTER.containsKey(nodeId)) {
-            throw new IllegalArgumentException("Unknown node: " + nodeId);
+    public int electionTimeoutMs = 500;     // randomised in [t, 2t)
+    public int heartbeatMs = 50;
+    public int requestTimeoutMs = 3000;     // a client write/read not finished by then fails
+    public int snapshotThreshold = 10_000;  // applied entries since the last snapshot before taking a new one
+    public int maxEntriesPerAppend = 512;
+    public String bindHost = "127.0.0.1";
+
+    public Config(String nodeId, Map<String, Member> members, Path dataDir) {
+        if (!members.containsKey(nodeId)) {
+            throw new IllegalArgumentException("Unknown node: " + nodeId + " (cluster: " + members.keySet() + ")");
         }
         this.nodeId = nodeId;
-        this.port = CLUSTER.get(nodeId);
-        this.peerIds = new ArrayList<>(CLUSTER.keySet());
+        this.members = new LinkedHashMap<>(members);
+        this.peerIds = new ArrayList<>(members.keySet());
         this.peerIds.remove(nodeId);
+        this.dataDir = dataDir;
     }
 
-    public String getNodeId() {
-        return nodeId;
+    /** Temporary: the old hardcoded 5-node localhost cluster. */
+    public Config(String nodeId) {
+        this(nodeId, localCluster(), Path.of("data", nodeId));
     }
 
-    public int getPort() {
-        return port;
+    private static Map<String, Member> localCluster() {
+        Map<String, Member> m = new LinkedHashMap<>();
+        for (int i = 1; i <= 5; i++) m.put("node" + i, new Member("127.0.0.1", 8000 + i, 9000 + i));
+        return m;
     }
 
-    public List<String> getPeerIds() {
-        return peerIds;
-    }
-
-    public int getPeerPort(String peerId) {
-        return CLUSTER.get(peerId);
-    }
+    public String getNodeId() { return nodeId; }
+    public int getPort() { return members.get(nodeId).raftPort(); }
+    public int getHttpPort() { return members.get(nodeId).httpPort(); }
+    public List<String> getPeerIds() { return peerIds; }
+    public Member getMember(String id) { return members.get(id); }
+    public Map<String, Member> getMembers() { return members; }
+    public Path getDataDir() { return dataDir; }
 }

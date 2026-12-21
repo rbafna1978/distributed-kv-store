@@ -228,9 +228,12 @@ public class RaftNode {
     public void convertToFollower(long term) {
         long oldTerm = getCurrentTerm();
         state = RaftState.FOLLOWER;
-        setCurrentTerm(term);
-        persistentState.setVotedFor(null);
-        leaderId = null;
+        if (term > oldTerm) {
+            // A vote is only ever cleared by moving to a new term; clearing it within a term allows two votes.
+            setCurrentTerm(term);
+            persistentState.setVotedFor(null);
+            leaderId = null;
+        }
         if (oldTerm != term) logger.info("Converting to FOLLOWER. Term: " + oldTerm + " -> " + term);
         
         if (heartbeatTimer != null) heartbeatTimer.cancel(false);
@@ -275,7 +278,7 @@ public class RaftNode {
             electionTimer.cancel(false);
         }
         
-        long timeout = 500 + (long)(Math.random() * 500); 
+        long timeout = config.electionTimeoutMs + (long) (Math.random() * config.electionTimeoutMs);
         electionTimer = scheduler.schedule(this::handleElectionTimeout, timeout, TimeUnit.MILLISECONDS);
     }
     
@@ -306,7 +309,7 @@ public class RaftNode {
             } finally {
                 lock.unlock();
             }
-        }, 0, 50, TimeUnit.MILLISECONDS);
+        }, 0, config.heartbeatMs, TimeUnit.MILLISECONDS);
     }
 
     private void applyLog() {

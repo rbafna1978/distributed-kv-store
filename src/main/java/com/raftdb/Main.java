@@ -56,7 +56,7 @@ public class Main {
 
         // Start HTTP Server for demo/curl
         // Use port + 1000 for HTTP to avoid conflict with gRPC
-        int httpPort = config.getPort() + 1000;
+        int httpPort = config.getHttpPort();
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(httpPort), 0);
         httpServer.createContext("/api/set", new SetHandler(raftNode));
         httpServer.createContext("/api/get", new GetHandler(raftNode));
