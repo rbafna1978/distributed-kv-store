@@ -320,6 +320,7 @@ public class RaftNode {
 
     public void convertToFollower(long term) {
         long oldTerm = getCurrentTerm();
+        boolean wasLeader = state == RaftState.LEADER;
         state = RaftState.FOLLOWER;
         failPending();
         if (term > oldTerm) {
@@ -330,7 +331,9 @@ public class RaftNode {
         if (oldTerm != term) logger.info("Converting to FOLLOWER. Term: " + oldTerm + " -> " + term);
         
         if (heartbeatTimer != null) heartbeatTimer.cancel(false);
-        resetElectionTimer();
+        // Only a leader lacks an election timer. Otherwise keep the running one: per Raft it is reset only on
+        // granting a vote or hearing from the leader (both call resetElectionTimer themselves).
+        if (wasLeader || electionTimer == null) resetElectionTimer();
     }
 
     public void convertToCandidate() {

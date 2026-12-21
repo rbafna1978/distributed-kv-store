@@ -71,4 +71,27 @@ class VotingTest {
         assertFalse(n.handleRequestVote(vote(3, "node3", 5, 1)).getVoteGranted(), "longer log with older last term loses");
         assertTrue(n.handleRequestVote(vote(3, "node3", 1, 2)).getVoteGranted());
     }
+
+    /**
+     * Raft resets the election timer only when it grants a vote or hears from the leader. Resetting it on every
+     * higher-term vote request lets candidates with stale logs keep the most up-to-date node from ever running.
+     */
+    @Test
+    void deniedVoteRequestsDoNotPostponeOurOwnElection() {
+        Config c = TestSupport.config("node1", cluster, dir);
+        c.electionTimeoutMs = 300;
+        RaftNode n = new RaftNode(c, new KVStore(), new RaftClient(c));
+        nodes.add(n);
+        n.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .addEntries(com.raftdb.proto.LogEntry.newBuilder().setTerm(1).setIndex(1)).build());
+        n.start();
+        boolean ranForElection = false;
+        long end = System.currentTimeMillis() + 2500;
+        while (System.currentTimeMillis() < end && !ranForElection) {
+            ranForElection = n.getState() == RaftState.CANDIDATE;
+            assertFalse(n.handleRequestVote(vote(n.getCurrentTerm() + 1, "node3", 0, 0)).getVoteGranted());
+            try { Thread.sleep(100); } catch (InterruptedException e) { throw new RuntimeException(e); }
+        }
+        assertTrue(ranForElection, "node with the better log never started an election");
+    }
 }
