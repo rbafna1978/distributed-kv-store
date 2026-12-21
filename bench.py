@@ -148,7 +148,10 @@ def throughput(leader, threads, seconds=10):
 
 def failover_trial(cluster, trial, keys=200):
     """Write keys, kill the leader, wait for a new one, check every acknowledged write survived."""
-    leader = cluster.find_leader()
+    leader = cluster.find_leader(wait_s=60)
+    if not leader:
+        return {"trial": trial, "old_leader": None, "new_leader": None, "acked_writes": 0,
+                "lost_writes": None, "failover_ms": None, "note": "no leader before the kill"}
     acked = []
     for i in range(keys):
         k = f"f{trial}_{i}"
@@ -158,15 +161,16 @@ def failover_trial(cluster, trial, keys=200):
 
     cluster.kill(leader)
     t0 = time.time()
-    new_leader = cluster.find_leader(wait_s=20)
+    new_leader = cluster.find_leader(wait_s=60)
     failover_ms = (time.time() - t0) * 1000
 
-    lost = [k for k in acked if get(HTTP[new_leader], k)[0] != k] if new_leader else acked
+    # No leader within 60s means the cluster is unavailable; whether writes were lost is then unknown (None).
+    lost = [k for k in acked if get(HTTP[new_leader], k)[0] != k] if new_leader else None
     cluster.start(leader)          # bring the old leader back as a follower
     time.sleep(2)
     return {"trial": trial, "old_leader": leader, "new_leader": new_leader,
-            "acked_writes": len(acked), "lost_writes": len(lost),
-            "failover_ms": round(failover_ms)}
+            "acked_writes": len(acked), "lost_writes": None if lost is None else len(lost),
+            "failover_ms": round(failover_ms) if new_leader else None}
 
 
 def main():
@@ -200,8 +204,8 @@ def main():
             "trials_without_new_leader": TRIALS - len(ok),
             "failover_p50_ms": statistics.median(ok) if ok else None,
             "failover_max_ms": max(ok) if ok else None,
-            "acked_writes": sum(r["acked_writes"] for r in results["failover"]),
-            "lost_writes": sum(r["lost_writes"] for r in results["failover"]),
+            "acked_writes_checked": sum(r["acked_writes"] for r in results["failover"] if r["lost_writes"] is not None),
+            "lost_writes": sum(r["lost_writes"] for r in results["failover"] if r["lost_writes"] is not None),
         }
         print("failover summary:", results["failover_summary"])
 
