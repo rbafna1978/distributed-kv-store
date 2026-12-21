@@ -1,97 +1,251 @@
-# Raft Distributed Key-Value Store
+# Raft key-value store
 
-A production-quality implementation of the Raft consensus algorithm in Java.
-Supports leader election, log replication, and fault tolerance.
+A key-value store replicated with the Raft consensus algorithm, written in Java 17 with gRPC. It is a learning
+project, not something to run in production: there is no membership change, no auth or TLS, and the limits below
+are real. This README claims only what the tests and the benchmark in this repo show.
 
-## Prerequisites
+## What is tested
 
-- Java 17+
-- Maven 3.6+
+| Property | Evidence |
+|---|---|
+| Every write the cluster acknowledged survives leader crashes, follower crashes, minority partitions and a whole-cluster crash (SIGKILL) | `ClusterFaultIT`: 5 node processes, 5 concurrent clients; every acknowledged write is read back afterwards |
+| Client-visible history is linearizable (reads never return stale or never-written values, even from a deposed leader) | `ClusterFaultIT` records every operation and checks each key's history with a Wing & Gong checker (`linearizability/Checker`) |
+| Term, vote and log survive restart; a restarted node can't vote twice in a term | `RestartTest`, `PersistentStateTest` |
+| A torn write at the end of the log is discarded on restart | `PersistentStateTest.tornTailIsDiscardedOnLoad` |
+| A follower with a conflicting, longer log converges (old code looped forever) | `LogMatchingTest.longerConflictingFollowerConvergesInTwoRounds` |
+| A write overwritten by a new leader is never reported as success | `ReplicationTest.overwrittenWriteIsNotAcknowledged` |
+| A retried write is applied once | `KVStoreTest.retriedWriteIsAppliedOnce` |
+| A lagging follower catches up from a snapshot, not by replaying the log | `SnapshotTest`, `ClusterFaultIT.laggingFollowerCatchesUpViaSnapshot` |
 
-## Building
+The fault tests were checked against deliberately broken builds: serving reads without the ReadIndex round fails
+`minorityPartitionsWithAndWithoutLeader` (3 of 3 runs), and dropping on-disk state at startup fails
+`wholeClusterKilledAndRestarted`.
+
+What is **not** tested: power loss (crashes are SIGKILL, so the OS page cache survives; see Limitations), disk
+corruption other than a torn tail, clock skew, message reordering or duplication beyond what gRPC over localhost
+produces, and clusters other than 5 nodes on one machine (plus 1- and 3-node in-JVM unit tests).
+
+## Benchmark: before and after
+
+`bench.py` starts 5 local node processes on one machine (Apple M5, macOS, JDK 27 running Java 17 bytecode),
+measures over HTTP, then kills the leader with SIGKILL 20 times. "Before" is the original code (commit `f364890`),
+"after" is this branch. Raw results: `bench_results_before_run1.json`, `bench_results_before_run2.json`,
+`bench_results_after.json`. The table below is generated from those files by `scripts/bench_table.py`. One run of
+each build per column, so treat small differences as noise.
+
+<!-- bench-table:start -->
+| Metric | Before, run 1 ¹ | Before, run 2 ¹ | After |
+|---|---|---|---|
+| SET p50 (ms), 1 client, sequential | 49.08 | 49.02 | 16.0 |
+| SET p99 (ms), 1 client, sequential | 54.92 | 55.95 | 20.33 |
+| GET p50 (ms), 1 client, sequential | 0.89 | 0.94 | 0.94 |
+| GET p99 (ms), 1 client, sequential | 1.81 | 1.41 | 2.71 |
+| writes/sec, 1 client | 20.0 | 19.9 | 64.5 |
+| SET p50 / p99 (ms), 1 client | 49.98 / 54.66 | 49.91 / 66.24 | 15.82 / 21.33 |
+| writes/sec, 4 clients | 80.0 | 80.0 | 109.7 |
+| SET p50 / p99 (ms), 4 clients | 50.02 / 56.39 | 50.03 / 55.55 | 36.77 / 48.02 |
+| writes/sec, 16 clients | 320.0 | 318.5 | 198.0 |
+| SET p50 / p99 (ms), 16 clients | 50.01 / 62.01 | 50.06 / 56.14 | 81.02 / 105.27 |
+| writes/sec, 64 clients | 1277.0 | 35.2 | 234.5 |
+| SET p50 / p99 (ms), 64 clients | 49.89 / 58.89 | 49.93 / 63.6 | 275.79 / 440.37 |
+| Leader-kill trials that got a new leader within 60 s | 2 of 20 | 2 of 20 | 20 of 20 |
+| Failover time p50 / min / max (ms) ² | 715.5 / 591 / 840 | 987.0 / 749 / 1225 | 690.5 / 565 / 2361 |
+| Lost acknowledged writes / writes checked ³ | 0 / 400 | 0 / 400 | 0 / 4000 |
+
+¹ **The old build was unstable; both of its runs are shown, not just the worse one.** At 64 clients the quiet run 2 reached 35.2 writes/s because commits stalled for roughly 5 minutes, while run 1 on the same code reached 1277.0 writes/s (and an earlier 5-trial run, `bench_results_original_5trials.json`, reached 1279.1). In both 20-trial runs it got a new committing leader after only the first 2 leader kills; in every later trial no node accepted a write within 60 s (run 2's logs show a leader existed but could not commit). Run 1 overlapped with this branch's unit tests on the same machine; run 2 had the machine to itself.
+² Time from the SIGKILL until some node accepts a write (HTTP 200), polling every node. Only trials that got a new leader are counted.
+³ Before each kill, 200 keys are written and acknowledged; after failover, each is read from the new leader. Trials with no new leader aren't checked, which is why the "before" columns cover fewer writes.
+<!-- bench-table:end -->
+
+What the numbers show:
+- **Latency.** The original code replicated only on the 50 ms heartbeat, so every write took about 50 ms. Now a
+  write is sent the moment it is proposed: 16.0 ms p50 for one client, and that includes an fsync on the leader and
+  one on a follower before the acknowledgement. The original never wrote to disk.
+- **Throughput at 16 and 64 clients is lower than run 1 of the original** (198.0 vs 320.0, and 234.5 vs 1277.0
+  writes/s). Each proposal fsyncs on its own while holding the node lock, so writes queue behind each other's fsync.
+  Group commit (one fsync for many proposals) would address this and isn't done. At 64 clients the original's
+  second run stalled: every node stopped logging for about 5 minutes and the leader stopped applying entries,
+  giving 35.2 writes/s. I didn't diagnose that stall in the old code.
+- **GET.** Before, a GET read the local map on whichever node got it, so it could be stale. After, it is a
+  ReadIndex read on the leader (one heartbeat round trip, no disk write). On localhost the p50 is the same.
+- **Failover.** The original build elected a new leader in 2 of 20 trials. Each killed node came back with an
+  empty log, and an empty follower caught up one entry per 50 ms heartbeat. Once a majority needed such a node, nothing
+  could commit until it caught up. Run 2's leader had applied index 14366, which at one entry per 50 ms is about
+  12 minutes. This branch got a new
+  leader in all 20 trials, with p50 690.5 ms and a range of 565 to 2361 ms, and lost none of the 4000 checked writes.
+
+## Quick start
+
+Requires Java 17+ and Maven.
 
 ```bash
-mvn clean package
+mvn clean package          # builds target/raft-kv-store.jar and runs the unit tests
 ```
 
-## Running the Cluster
-
-You need to start 5 terminal windows, one for each node.
-
-**Terminal 1:**
-```bash
-java -jar target/raft-kv-store.jar node1 8001
-```
-
-**Terminal 2:**
-```bash
-java -jar target/raft-kv-store.jar node2 8002
-```
-
-**Terminal 3:**
-```bash
-java -jar target/raft-kv-store.jar node3 8003
-```
-
-**Terminal 4:**
-```bash
-java -jar target/raft-kv-store.jar node4 8004
-```
-
-**Terminal 5:**
-```bash
-java -jar target/raft-kv-store.jar node5 8005
-```
-
-*Note: The second argument (port) is validated against the internal configuration but the configuration dictates the cluster topology.*
-
-## API Usage
-
-Each node exposes an HTTP API on `Port + 1000`.
-For `node1` (8001), the API is at `9001`.
-
-**1. Set a Value (Send to Leader)**
-If you send to a follower, it might error or redirect (implementation returns 503 if not leader).
-Try sending to `node1` (likely leader if started first, or check logs).
+Start five nodes, one per terminal (or background them):
 
 ```bash
-curl -X POST http://localhost:9001/api/set -d '{"key":"name","value":"Gemini"}'
+RAFT_CONFIG=cluster-local.properties java -jar target/raft-kv-store.jar node1
+RAFT_CONFIG=cluster-local.properties java -jar target/raft-kv-store.jar node2
+RAFT_CONFIG=cluster-local.properties java -jar target/raft-kv-store.jar node3
+RAFT_CONFIG=cluster-local.properties java -jar target/raft-kv-store.jar node4
+RAFT_CONFIG=cluster-local.properties java -jar target/raft-kv-store.jar node5
 ```
 
-**2. Get a Value**
-Can be read from any node (eventual consistency).
+Each node keeps its state in `data/<nodeId>/`. Find the leader, then write and read through it:
 
 ```bash
-curl "http://localhost:9002/api/get?key=name"
-# Returns: {"value":"Gemini"}
+for p in 9001 9002 9003 9004 9005; do curl -s localhost:$p/admin/status; echo; done
+# {"id":"node3","state":"LEADER","term":2,"leader":"node3","commitIndex":1,...}
+
+curl -X POST localhost:9003/api/set -d '{"key":"name","value":"raft"}'
+# {"status":"ok"}
+curl "localhost:9003/api/get?key=name"
+# {"value":"raft"}
+curl "localhost:9003/api/get?key=missing"
+# {"value":null}
+curl -X DELETE "localhost:9003/api/delete?key=name"
+# {"status":"ok"}
 ```
 
-**3. Delete a Value**
+A follower answers `503` with the leader's id and a `Location` header pointing at the leader's HTTP address:
 
 ```bash
-curl -X DELETE "http://localhost:9001/api/delete?key=name"
+curl -i -X POST localhost:9001/api/set -d '{"key":"name","value":"raft"}'
+# HTTP/1.1 503 Service Unavailable
+# Location: http://127.0.0.1:9003/api/set
+# {"error":"Not Leader","leader":"node3"}
 ```
 
-## Testing Fault Tolerance
+Kill the leader (Ctrl+C or `kill -9`) and another node reports `"state":"LEADER"`; in the benchmark's 20 leader
+kills that took 690.5 ms at the median, ranging from 565 to 2361 ms.
+Restart the killed node and it rejoins with its log.
 
-1. Start all 5 nodes.
-2. Set a key.
-3. Identify the LEADER from the logs (look for `[nodeX] Became LEADER`).
-4. Kill the leader's process (Ctrl+C).
-5. Watch the logs of other nodes. One will timeout and start an election.
-6. A new leader will be elected.
-7. `curl` the new leader or any follower to verify the data is still there.
+### Docker Compose
 
-## Implementation Details
+```bash
+docker compose up --build      # 5 nodes; HTTP on localhost:9001-9005, gRPC on 8001-8005
+```
 
-- **Consensus**: Raft (Leader Election, Log Replication)
-- **Transport**: gRPC with Protocol Buffers
-- **Storage**: In-memory ConcurrentHashMap
-- **Language**: Java 17
+Each node has its own named volume, so `docker compose kill node3 && docker compose start node3` restarts it with
+its state. In Compose, the `Location` header names the container (`node3:9003`), which only resolves inside the
+Compose network. CI builds the image and checks that a write survives `docker compose kill` + `start` of every node.
 
-## Project Structure
+## API
 
-- `com.raftdb.raft`: Core Raft logic (Node, Election, Replication)
-- `com.raftdb.rpc`: gRPC service implementations and client
-- `com.raftdb.storage`: State machine
-- `com.raftdb.proto`: Protobuf definitions
+### HTTP (port `httpPort`)
+
+| Request | Success | Errors |
+|---|---|---|
+| `POST /api/set` body `{"key":"k","value":"v"}` | `200 {"status":"ok"}` | `400` no key, `503` not leader, `504` timeout or outcome unknown |
+| `GET /api/get?key=k` | `200 {"value":"v"}` or `{"value":null}` | `400`, `503`, `504` |
+| `DELETE /api/delete?key=k` | `200 {"status":"ok"}` | `400`, `503`, `504` |
+| `GET /admin/status` | node id, role, term, leader, commit/applied/last log/snapshot index | |
+| `GET /admin/block?peers=a,b` | test only, exists only with `RAFT_ENABLE_FAULTS=true`: drop all Raft RPCs to those peers (empty list heals) | |
+
+`504` on a write means the write may or may not have been applied. HTTP writes have no request id, so retrying one
+after a `504` can apply it twice. Use the Java client when that matters.
+
+The JSON parsing is minimal: values must not contain escaped quotes.
+
+### gRPC client API and `KvClient`
+
+`ClientService.ExecuteCommand` (see `src/main/proto/raft.proto`). `com.raftdb.client.KvClient` wraps it:
+
+```java
+try (KvClient kv = new KvClient(Map.of("node1", "127.0.0.1:8001", "node2", "127.0.0.1:8002", "node3", "127.0.0.1:8003"),
+                                500,      // per-attempt deadline, ms
+                                10_000)) { // overall deadline, ms
+    kv.set("name", "raft");
+    String v = kv.get("name");   // linearizable; null if absent
+    kv.delete("name");
+}
+```
+
+It follows `Not Leader` hints, retries across failovers until the overall deadline, and then throws
+`KvClient.UnknownOutcomeException`. Every write carries `(clientId, seq)`, the same on every retry, and the state
+machine applies each pair at most once. One `KvClient` per thread: deduplication assumes one write in flight per
+client.
+
+## Configuration
+
+Settings come from a properties file named by `RAFT_CONFIG` and from environment variables, which win.
+The env name is `RAFT_` plus the key in upper snake case.
+
+| Key / env var | Default | Meaning |
+|---|---|---|
+| `cluster` / `RAFT_CLUSTER` | required | `id=host:raftPort:httpPort,...` for every member |
+| `nodeId` / `RAFT_NODE_ID` | first CLI argument | this node's id |
+| `dataDir` / `RAFT_DATA_DIR` | `data/<nodeId>` | where meta, log and snapshot live |
+| `bindHost` / `RAFT_BIND_HOST` | `127.0.0.1` | interface both servers listen on (`0.0.0.0` in Docker) |
+| `electionTimeoutMs` | 500 | election timeout, randomised in [t, 2t) |
+| `heartbeatMs` | 50 | leader heartbeat interval |
+| `requestTimeoutMs` | 3000 | a client read or write not done by then fails |
+| `snapshotThreshold` | 10000 | applied entries between snapshots |
+| `maxEntriesPerAppend` | 512 | cap on entries per AppendEntries |
+| `enableFaults` | false | enables `/admin/block` (tests only) |
+
+## Design
+
+All Raft state on a node is guarded by one lock (`RaftNode.lock`). RPC handlers make their changes durable before
+they reply.
+
+**Storage** (`storage/PersistentState`), one directory per node:
+- `meta`: current term and vote. Rewritten as tmp file, fsync, atomic rename, fsync of the directory.
+- `log`: records of `[length][crc32][LogEntry protobuf]`, appended and fsynced (`FileChannel.force`) before the
+  RPC reply or the client's acknowledgement. Conflicting suffixes are removed with `truncate` + fsync. On startup,
+  a partial or corrupt record at the tail (a crash mid-append) is cut off. It was never acknowledged.
+- `snapshot`: last included index and term plus the state machine (data and dedup table), written atomically. After
+  a snapshot the log file is rewritten without the covered prefix. Startup also handles a crash between those two steps.
+
+**Elections.** Randomised timeout in [500, 1000) ms. The timer is reset only when granting a vote or hearing from
+the current leader. It is not reset on stepping down to a higher term. Resetting it there let candidates with stale
+logs keep the most up-to-date node from ever running; the partition test found that. Votes require an up-to-date log
+(§5.4.1). A new leader appends a no-op so it can commit entries from earlier terms (§5.4.2).
+
+**Replication.** `propose` appends and fsyncs, then sends AppendEntries to every idle follower at once. There is at
+most one RPC in flight per follower. When it returns and the follower is still behind, the next one goes out
+immediately, so entries batch under load. A follower whose RPC failed is retried at the heartbeat interval. Followers
+reject a mismatched `prevLogIndex` with `conflictTerm`/`conflictIndex`, and the leader skips a whole term per round
+trip (§5.3 optimisation), never past its own log. A follower commits only up to the last entry the request verified.
+
+**Snapshots.** Each node snapshots on its own every `snapshotThreshold` applied entries. When a follower needs an
+entry the leader has compacted away, the leader sends `InstallSnapshot` (one message, whole snapshot). If the
+follower's log agrees at the snapshot point it keeps the suffix; otherwise it drops its log.
+
+**Reads (ReadIndex, Raft thesis §6.4).** The leader records its commit index (or its no-op's index until that
+commits), then waits until a majority answers a heartbeat sent after the read arrived. That proves it was still
+leader. Then it waits until the state machine reaches that index and answers. Followers redirect. A read costs one
+heartbeat round trip but no log write or fsync.
+
+**Writes and failures.** A pending write remembers its log index and term. It succeeds only if the entry applied
+at that index has that term. It fails as "Unknown outcome" if the leader steps down first (it may still commit), and
+it times out after `requestTimeoutMs`.
+
+**Exactly-once.** The state machine keeps the highest applied `seq` per `clientId` and skips older ones. The table
+is part of the snapshot.
+
+## Running the tests
+
+```bash
+mvn verify      # 53 unit tests (surefire), then 5 integration tests (failsafe) that start real node processes
+```
+
+Integration test logs go to `target/it-logs/<test>/`. `bench.py` (Python 3, standard library only) reproduces the
+table above: `python3 bench.py out.json`, or `JAR=other.jar python3 bench.py out.json` to benchmark another build.
+
+## Limitations
+
+- **Crash-tested, not power-loss-tested.** Tests kill processes with SIGKILL, which keeps the OS page cache. On
+  Linux `force()` is a real fsync. On macOS it does not issue `F_FULLFSYNC`, so the drive cache could still lose
+  acknowledged writes on power loss.
+- **No leader lease or check-quorum.** A leader cut off from the majority keeps believing it leads. It can't
+  acknowledge anything (writes time out; ReadIndex reads fail), but clients pinned to it wait for timeouts instead of
+  being redirected.
+- **No membership changes.** The cluster is fixed by config.
+- **Snapshots** are taken synchronously under the node lock (a pause proportional to the data size) and sent as a
+  single gRPC message, so the state must stay under 64 MB.
+- **One global lock** per node, and one fsync per append batch (no group commit across proposals).
+- **The dedup table never shrinks**: one entry per client id, forever.
+- **HTTP writes have no request id** (see API). No auth, no TLS.
+- The whole log file is read into memory on startup. Compaction keeps it small.

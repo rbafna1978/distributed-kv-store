@@ -1,0 +1,78 @@
+{
+  "sequential": {
+    "writes": 500,
+    "failed": 0,
+    "set_p50_ms": 48.84,
+    "set_p99_ms": 55.86,
+    "get_p50_ms": 1.09,
+    "get_p99_ms": 2.04
+  },
+  "throughput": [
+    {
+      "threads": 1,
+      "writes_per_sec": 20.0,
+      "p50_ms": 49.71,
+      "p99_ms": 57.3
+    },
+    {
+      "threads": 4,
+      "writes_per_sec": 80.0,
+      "p50_ms": 49.98,
+      "p99_ms": 55.97
+    },
+    {
+      "threads": 16,
+      "writes_per_sec": 319.5,
+      "p50_ms": 49.92,
+      "p99_ms": 60.41
+    },
+    {
+      "threads": 64,
+      "writes_per_sec": 1279.1,
+      "p50_ms": 49.99,
+      "p99_ms": 63.44
+    }
+  ],
+  "failover": [
+    {
+      "trial": 0,
+      "old_leader": "node5",
+      "new_leader": "node3",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 605
+    },
+    {
+      "trial": 1,
+      "old_leader": "node3",
+      "new_leader": "node1",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 753
+    },
+    {
+      "trial": 2,
+      "old_leader": "node1",
+      "new_leader": null,
+      "acked_writes": 200,
+      "lost_writes": 200,
+      "failover_ms": 21917
+    },
+    {
+      "trial": 3,
+      "old_leader": "node1",
+      "new_leader": null,
+      "acked_writes": 200,
+      "lost_writes": 200,
+      "failover_ms": 21479
+    },
+    {
+      "trial": 4,
+      "old_leader": "node3",
+      "new_leader": "node5",
+      "acked_writes": 200,
+      "lost_writes": 0,
+      "failover_ms": 598
+    }
+  ]
+}

@@ -10,6 +10,7 @@ option java_outer_classname = "RaftProto";
 service RaftService {
   rpc RequestVote (VoteRequest) returns (VoteResponse) {}
   rpc AppendEntries (AppendEntriesRequest) returns (AppendEntriesResponse) {}
+  rpc InstallSnapshot (InstallSnapshotRequest) returns (InstallSnapshotResponse) {}
 }
 
 // Service for External Clients
@@ -29,10 +30,15 @@ message Command {
     SET = 0;
     GET = 1;
     DELETE = 2;
+    NOOP = 3;   // appended by a new leader so it can commit an entry of its own term
   }
   Operation operation = 1;
   string key = 2;
   string value = 3; // Empty for GET/DELETE
+  // Request ID for writes: a client numbers its writes 1, 2, 3... and sends the same (clientId, seq) on every
+  // retry; the state machine applies each (clientId, seq) at most once. Empty clientId = no deduplication.
+  string clientId = 4;
+  int64 seq = 5;
 }
 
 message CommandResponse {
@@ -40,6 +46,7 @@ message CommandResponse {
   string value = 2; // For GET
   string leaderId = 3; // Redirect info if not leader
   string error = 4;
+  bool found = 5;      // GET: whether the key exists
 }
 
 // RPC Messages
@@ -67,5 +74,35 @@ message AppendEntriesRequest {
 message AppendEntriesResponse {
   int64 term = 1;
   bool success = 2;
-  int64 matchIndex = 3; // Optimization for fast backtracking
+  reserved 3;
+  // On rejection (Raft 5.3 optimisation): the term of the follower's entry at prevLogIndex (0 if it has none)
+  // and the first index the follower holds with that term (or its last index + 1 when its log is too short).
+  int64 conflictTerm = 4;
+  int64 conflictIndex = 5;
+}
+
+// Whole snapshot in one message (no chunking).
+message InstallSnapshotRequest {
+  int64 term = 1;
+  string leaderId = 2;
+  int64 lastIncludedIndex = 3;
+  int64 lastIncludedTerm = 4;
+  bytes data = 5;
+}
+
+message InstallSnapshotResponse {
+  int64 term = 1;
+}
+
+// On-disk snapshot file.
+message SnapshotFile {
+  int64 lastIncludedIndex = 1;
+  int64 lastIncludedTerm = 2;
+  bytes data = 3;
+}
+
+// State machine contents inside a snapshot.
+message KvSnapshot {
+  map<string, string> data = 1;
+  map<string, int64> lastSeq = 2;  // dedup table: highest applied seq per clientId
 }

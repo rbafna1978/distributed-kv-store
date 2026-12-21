@@ -4,12 +4,9 @@ import com.raftdb.proto.ClientServiceGrpc;
 import com.raftdb.proto.Command;
 import com.raftdb.proto.CommandResponse;
 import com.raftdb.raft.RaftNode;
-import com.raftdb.raft.RaftState;
 import io.grpc.stub.StreamObserver;
 
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-
+/** Client API. Every operation runs on the leader; other nodes answer "Not Leader" with a leader hint. */
 public class ClientServiceImpl extends ClientServiceGrpc.ClientServiceImplBase {
     private final RaftNode raftNode;
 
@@ -18,53 +15,31 @@ public class ClientServiceImpl extends ClientServiceGrpc.ClientServiceImplBase {
     }
 
     @Override
-    public void executeCommand(Command request, StreamObserver<CommandResponse> responseObserver) {
-        if (raftNode.getState() != RaftState.LEADER && request.getOperation() != Command.Operation.GET) {
-            String leaderId = raftNode.getLeaderId();
-            responseObserver.onNext(CommandResponse.newBuilder()
-                    .setSuccess(false)
-                    .setLeaderId(leaderId != null ? leaderId : "")
-                    .setError("Not Leader")
-                    .build());
-            responseObserver.onCompleted();
-            return;
-        }
-
+    public void executeCommand(Command request, StreamObserver<CommandResponse> out) {
         if (request.getOperation() == Command.Operation.GET) {
-            String value = raftNode.getKvStore().get(request.getKey());
-            responseObserver.onNext(CommandResponse.newBuilder()
-                    .setSuccess(true)
-                    .setValue(value != null ? value : "")
-                    .build());
-            responseObserver.onCompleted();
+            raftNode.read(request.getKey()).whenComplete((value, ex) ->
+                    reply(out, ex, CommandResponse.newBuilder().setSuccess(true).setFound(value != null).setValue(value == null ? "" : value)));
+        } else if (request.getOperation() == Command.Operation.SET || request.getOperation() == Command.Operation.DELETE) {
+            raftNode.propose(request).whenComplete((ok, ex) -> reply(out, ex, CommandResponse.newBuilder().setSuccess(true)));
         } else {
-            // SET / DELETE
-            CompletableFuture<Boolean> future = raftNode.propose(request);
-            future.whenComplete((success, ex) -> {
-                if (ex != null) {
-                    responseObserver.onNext(CommandResponse.newBuilder()
-                            .setSuccess(false)
-                            .setError(ex.getMessage())
-                            .build());
-                } else {
-                    responseObserver.onNext(CommandResponse.newBuilder()
-                            .setSuccess(true)
-                            .build());
-                }
-                responseObserver.onCompleted();
-            });
-            
-            // Timeout safety
-            try {
-                if (!future.isDone()) {
-                    // This blocks the gRPC thread which is bad, but for simplicity in this demo it's ok.
-                    // Better would be async completion, which I did above. 
-                    // But I need to handle timeout if future never completes (e.g. leader crash).
-                    // Scheduled executor could complete it exceptionally.
-                }
-            } catch (Exception e) {
-                 // ignore
-            }
+            reply(out, new IllegalArgumentException("unsupported operation " + request.getOperation()), null);
         }
+    }
+
+    private void reply(StreamObserver<CommandResponse> out, Throwable ex, CommandResponse.Builder ok) {
+        if (ex == null) {
+            out.onNext(ok.build());
+        } else {
+            String leader = raftNode.getLeaderId();
+            out.onNext(CommandResponse.newBuilder().setSuccess(false).setError(describe(ex))
+                    .setLeaderId(leader == null ? "" : leader).build());
+        }
+        out.onCompleted();
+    }
+
+    /** "Not Leader..." means retry elsewhere; "TimeoutException" means the outcome of a write is unknown. */
+    public static String describe(Throwable ex) {
+        while (ex instanceof java.util.concurrent.CompletionException && ex.getCause() != null) ex = ex.getCause();
+        return ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
     }
 }
