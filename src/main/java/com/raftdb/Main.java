@@ -2,7 +2,6 @@ package com.raftdb;
 
 import com.raftdb.config.Config;
 import com.raftdb.proto.Command;
-import com.raftdb.proto.LogEntry;
 import com.raftdb.raft.RaftNode;
 import com.raftdb.rpc.ClientServiceImpl;
 import com.raftdb.rpc.RaftClient;
@@ -10,176 +9,167 @@ import com.raftdb.rpc.RaftServiceImpl;
 import com.raftdb.storage.KVStore;
 import com.raftdb.util.Logger;
 import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import io.grpc.Server;
-import io.grpc.ServerBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 
 public class Main {
-    private static Logger logger;
-
     public static void main(String[] args) throws IOException, InterruptedException {
-        if (args.length < 2) {
-            System.err.println("Usage: java -jar raft-kv-store.jar <nodeId> <port>");
+        Config config;
+        try {
+            config = Config.load(args.length > 0 ? args[0] : null, System.getenv());
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            System.err.println("Usage: RAFT_CLUSTER=id=host:raftPort:httpPort,... java -jar raft-kv-store.jar <nodeId>");
             System.exit(1);
+            return;
         }
-
-        String nodeId = args[0];
-        // Port arg is ignored in favor of Config.java for peer communication, 
-        // but we verify it matches or use it for HTTP.
-        // Actually Config has hardcoded ports for cluster members.
-        // We will trust Config for gRPC ports.
-        
-        Config config = new Config(nodeId);
-        logger = new Logger(Main.class, nodeId);
+        Logger logger = new Logger(Main.class, config.getNodeId());
 
         KVStore kvStore = new KVStore();
         RaftClient raftClient = new RaftClient(config);
         RaftNode raftNode = new RaftNode(config, kvStore, raftClient);
 
-        // Start gRPC Server
-        Server grpcServer = io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forAddress(new java.net.InetSocketAddress("127.0.0.1", config.getPort()))
+        Server grpcServer = NettyServerBuilder.forAddress(new InetSocketAddress(config.bindHost, config.getPort()))
                 .addService(new RaftServiceImpl(raftNode))
                 .addService(new ClientServiceImpl(raftNode))
                 .maxInboundMessageSize(Config.MAX_MESSAGE_BYTES)
                 .build()
                 .start();
+        logger.info("gRPC server on " + config.bindHost + ":" + config.getPort() + ", data in " + config.getDataDir());
 
-        logger.info("gRPC Server started on port " + config.getPort());
-
-        // Start Raft Node
         raftNode.start();
 
-        // Start HTTP Server for demo/curl
-        // Use port + 1000 for HTTP to avoid conflict with gRPC
-        int httpPort = config.getHttpPort();
-        HttpServer httpServer = HttpServer.create(new InetSocketAddress(httpPort), 0);
-        httpServer.createContext("/api/set", new SetHandler(raftNode));
-        httpServer.createContext("/api/get", new GetHandler(raftNode));
-        httpServer.createContext("/api/delete", new DeleteHandler(raftNode));
-        httpServer.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
-        httpServer.start();
-        
-        logger.info("HTTP API started on port " + httpPort);
+        HttpServer http = HttpServer.create(new InetSocketAddress(config.bindHost, config.getHttpPort()), 0);
+        new HttpApi(raftNode, config).register(http);
+        http.setExecutor(Executors.newCachedThreadPool());
+        http.start();
+        logger.info("HTTP API on " + config.bindHost + ":" + config.getHttpPort());
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             logger.info("Shutting down...");
-            raftNode.stop();
-            raftClient.shutdown();
+            http.stop(0);
             grpcServer.shutdown();
-            httpServer.stop(0);
+            raftClient.shutdown();
+            raftNode.stop();
         }));
 
         grpcServer.awaitTermination();
     }
 
-    static class SetHandler implements HttpHandler {
-        private final RaftNode raftNode;
-        public SetHandler(RaftNode raftNode) { this.raftNode = raftNode; }
+    /** JSON-over-HTTP API for curl and bench.py. Writes and reads run on the leader; others answer 503 + leader. */
+    static class HttpApi {
+        private final RaftNode node;
+        private final Config config;
 
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            if ("POST".equals(exchange.getRequestMethod())) {
-                // Parse JSON simply (assuming {"key":"k","value":"v"})
-                String body = new String(exchange.getRequestBody().readAllBytes());
-                String key = extractJson(body, "key");
-                String value = extractJson(body, "value");
+        HttpApi(RaftNode node, Config config) {
+            this.node = node;
+            this.config = config;
+        }
 
-                Command cmd = Command.newBuilder()
-                        .setOperation(Command.Operation.SET)
-                        .setKey(key)
-                        .setValue(value)
-                        .build();
-
-                handleCommand(exchange, raftNode, cmd);
-            } else {
-                sendResponse(exchange, 405, "Method Not Allowed");
+        void register(HttpServer http) {
+            http.createContext("/api/set", ex -> {
+                if (!method(ex, "POST")) return;
+                String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                Command cmd = Command.newBuilder().setOperation(Command.Operation.SET)
+                        .setKey(jsonField(body, "key")).setValue(jsonField(body, "value")).build();
+                respond(ex, node.propose(cmd).thenApply(ok -> "{\"status\":\"ok\"}"));
+            });
+            http.createContext("/api/get", ex -> {
+                if (!method(ex, "GET")) return;
+                String key = query(ex).get("key");
+                respond(ex, node.read(key).thenApply(v -> "{\"value\":" + (v == null ? "null" : quote(v)) + "}"));
+            });
+            http.createContext("/api/delete", ex -> {
+                if (!method(ex, "DELETE")) return;
+                Command cmd = Command.newBuilder().setOperation(Command.Operation.DELETE).setKey(query(ex).get("key")).build();
+                respond(ex, node.propose(cmd).thenApply(ok -> "{\"status\":\"ok\"}"));
+            });
+            http.createContext("/admin/status", ex -> send(ex, 200, node.statusJson()));
+            if (config.enableFaults) {
+                // Test-only: drop all Raft RPCs to the listed peers (empty list heals). Lets tests partition processes.
+                http.createContext("/admin/block", ex -> {
+                    String peers = query(ex).getOrDefault("peers", "");
+                    node.getRaftClient().blocked.clear();
+                    Arrays.stream(peers.split(",")).filter(p -> !p.isBlank()).forEach(node.getRaftClient().blocked::add);
+                    send(ex, 200, "{\"blocked\":" + quote(node.getRaftClient().blocked.toString()) + "}");
+                });
             }
         }
-    }
 
-    static class GetHandler implements HttpHandler {
-        private final RaftNode raftNode;
-        public GetHandler(RaftNode raftNode) { this.raftNode = raftNode; }
-
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            if ("GET".equals(exchange.getRequestMethod())) {
-                String query = exchange.getRequestURI().getQuery();
-                String key = query.split("=")[1];
-                
-                String value = raftNode.getKvStore().get(key);
-                String json = "{\"value\":\"" + (value == null ? "" : value) + "\"}";
-                sendResponse(exchange, 200, json);
-            } else {
-                sendResponse(exchange, 405, "Method Not Allowed");
-            }
-        }
-    }
-
-    static class DeleteHandler implements HttpHandler {
-        private final RaftNode raftNode;
-        public DeleteHandler(RaftNode raftNode) { this.raftNode = raftNode; }
-
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            if ("DELETE".equals(exchange.getRequestMethod())) {
-                String query = exchange.getRequestURI().getQuery();
-                String key = query.split("=")[1];
-
-                Command cmd = Command.newBuilder()
-                        .setOperation(Command.Operation.DELETE)
-                        .setKey(key)
-                        .build();
-
-                handleCommand(exchange, raftNode, cmd);
-            } else {
-                sendResponse(exchange, 405, "Method Not Allowed");
-            }
-        }
-    }
-
-    private static void handleCommand(HttpExchange exchange, RaftNode raftNode, Command cmd) throws IOException {
-        CompletableFuture<Boolean> future = raftNode.propose(cmd);
-        future.whenComplete((success, ex) -> {
-            try {
-                if (ex != null) {
-                     // If redirect needed
-                     if (ex.getMessage().contains("Not Leader")) {
-                         String leader = raftNode.getLeaderId();
-                         String msg = "{\"error\":\"Not Leader\", \"leader\":\"" + leader + "\"}";
-                         sendResponse(exchange, 503, msg);
-                     } else {
-                         sendResponse(exchange, 500, "{\"error\":\"" + ex.getMessage() + "\"}");
-                     }
-                } else {
-                    sendResponse(exchange, 200, "{\"status\":\"ok\"}");
+        private void respond(HttpExchange ex, CompletableFuture<String> result) {
+            result.whenComplete((json, err) -> {
+                try {
+                    if (err == null) {
+                        send(ex, 200, json);
+                        return;
+                    }
+                    String msg = ClientServiceImpl.describe(err);
+                    if (msg.startsWith("Not Leader")) {
+                        String leader = node.getLeaderId();
+                        Config.Member m = leader == null ? null : config.getMember(leader);
+                        if (m != null) ex.getResponseHeaders().set("Location", "http://" + m.host() + ":" + m.httpPort() + ex.getRequestURI());
+                        send(ex, 503, "{\"error\":" + quote(msg) + ",\"leader\":" + (leader == null ? "null" : quote(leader)) + "}");
+                    } else if (msg.contains("Timeout")) {
+                        send(ex, 504, "{\"error\":\"timeout: outcome unknown\"}");
+                    } else {
+                        send(ex, 500, "{\"error\":" + quote(msg) + "}");
+                    }
+                } catch (IOException e) {
+                    ex.close();
                 }
-            } catch (IOException e) {
-                e.printStackTrace();
+            });
+        }
+
+        private static boolean method(HttpExchange ex, String m) throws IOException {
+            if (m.equals(ex.getRequestMethod())) return true;
+            send(ex, 405, "{\"error\":\"method not allowed\"}");
+            return false;
+        }
+
+        private static void send(HttpExchange ex, int code, String body) throws IOException {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(code, bytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(bytes);
             }
-        });
-    }
+        }
 
-    private static void sendResponse(HttpExchange exchange, int code, String response) throws IOException {
-        exchange.sendResponseHeaders(code, response.length());
-        OutputStream os = exchange.getResponseBody();
-        os.write(response.getBytes());
-        os.close();
-    }
+        private static Map<String, String> query(HttpExchange ex) {
+            Map<String, String> m = new HashMap<>();
+            String q = ex.getRequestURI().getRawQuery();
+            if (q == null) return m;
+            for (String pair : q.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0) m.put(URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
+                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+            }
+            return m;
+        }
 
-    // Very basic JSON extractor
-    private static String extractJson(String json, String key) {
-        int keyIdx = json.indexOf("\"" + key + "\"");
-        if (keyIdx == -1) return "";
-        int colonIdx = json.indexOf(":", keyIdx);
-        int startQuote = json.indexOf("\"", colonIdx);
-        int endQuote = json.indexOf("\"", startQuote + 1);
-        return json.substring(startQuote + 1, endQuote);
+        // ponytail: minimal JSON (flat string fields, no escapes inside input values); use a JSON library if the API grows.
+        static String jsonField(String json, String key) {
+            int k = json.indexOf("\"" + key + "\"");
+            if (k < 0) return "";
+            int start = json.indexOf('"', json.indexOf(':', k) + 1);
+            int end = json.indexOf('"', start + 1);
+            return start < 0 || end < 0 ? "" : json.substring(start + 1, end);
+        }
+
+        static String quote(String s) {
+            return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        }
     }
 }

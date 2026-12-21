@@ -429,6 +429,18 @@ public class RaftNode {
         }
     }
 
+    public String statusJson() {
+        lock.lock();
+        try {
+            return String.format("{\"id\":\"%s\",\"state\":\"%s\",\"term\":%d,\"leader\":%s,\"commitIndex\":%d,"
+                            + "\"lastApplied\":%d,\"lastLogIndex\":%d,\"snapshotIndex\":%d}",
+                    config.getNodeId(), state, getCurrentTerm(), leaderId == null ? "null" : "\"" + leaderId + "\"",
+                    commitIndex, lastApplied, getLastLogIndex(), getSnapshotIndex());
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public void stop() {
         scheduler.shutdownNow();
         lock.lock();

@@ -1,0 +1,44 @@
+# Five-node cluster. HTTP API on localhost:9001-9005, gRPC client API on localhost:8001-8005.
+#   docker compose up --build
+#   curl -X POST localhost:9001/api/set -d '{"key":"k","value":"v"}'   # 503 + "leader" if node1 isn't leader
+# Each node keeps its term, vote, log and snapshot in its own named volume, so `docker compose restart nodeN`
+# (or kill + start) brings it back with its state.
+x-node: &node
+  build: .
+  environment: &env
+    RAFT_CLUSTER: node1=node1:8001:9001,node2=node2:8002:9002,node3=node3:8003:9003,node4=node4:8004:9004,node5=node5:8005:9005
+  restart: unless-stopped
+
+services:
+  node1:
+    <<: *node
+    command: ["node1"]
+    ports: ["8001:8001", "9001:9001"]
+    volumes: ["node1:/data"]
+  node2:
+    <<: *node
+    command: ["node2"]
+    ports: ["8002:8002", "9002:9002"]
+    volumes: ["node2:/data"]
+  node3:
+    <<: *node
+    command: ["node3"]
+    ports: ["8003:8003", "9003:9003"]
+    volumes: ["node3:/data"]
+  node4:
+    <<: *node
+    command: ["node4"]
+    ports: ["8004:8004", "9004:9004"]
+    volumes: ["node4:/data"]
+  node5:
+    <<: *node
+    command: ["node5"]
+    ports: ["8005:8005", "9005:9005"]
+    volumes: ["node5:/data"]
+
+volumes:
+  node1:
+  node2:
+  node3:
+  node4:
+  node5:
