@@ -26,11 +26,11 @@ I pinned it down with a unit test:
 It sends a node a stream of higher-term vote requests that it must deny, and asserts the node still becomes a
 candidate on its own. It failed before the fix and passes after.
 
-**Fix.** New `RaftNode.java:343`: `if (wasLeader || electionTimer == null) resetElectionTimer();`. A deposed leader
+**Fix.** New `RaftNode.java:353`: `if (wasLeader || electionTimer == null) resetElectionTimer();`. A deposed leader
 has no running election timer, so it needs one. Otherwise the existing timer keeps running. Resets happen only where
 Raft says: on granting a vote (in `handleRequestVote`) and on a valid AppendEntries or InstallSnapshot from the
 leader. The same commit also stopped `convertToFollower` clearing `votedFor` within a term (old `:232`), which
-could let a node vote twice in one term. New `:333-337` clears the vote only when the term goes up.
+could let a node vote twice in one term. New `:343-347` clears the vote only when the term goes up.
 
 **Interviewer question.** "Why not reset the timer whenever you see a higher term? It seems harmless."
 **Answer.** It hands control of your timer to any node that can send you a message, including nodes that can't win.
@@ -58,10 +58,10 @@ isolates the leader, proposes `x` on it, commits other writes on the majority, h
 absent and that the old future fails with "Unknown outcome".
 
 **Fix.** Three parts:
-- New `RaftNode.java:35`, `:262`: a pending write remembers the term it was proposed in, `PendingWrite(term, future)`.
-- New `applyLog` (`:429-433`) completes it only if the applied entry's term equals that term. Same index and same
+- New `RaftNode.java:35`, `:273`: a pending write remembers the term it was proposed in, `PendingWrite(term, future)`.
+- New `applyLog` (`:439-443`) completes it only if the applied entry's term equals that term. Same index and same
   term means the same entry (Log Matching Property). A different term means it was overwritten, so it fails.
-- New `failPending` (`:319-324`), called from `convertToFollower` (`:332`), fails every pending write the moment we
+- New `failPending` (`:329-334`), called from `convertToFollower` (`:342`), fails every pending write the moment we
   stop being leader. The message is "Unknown outcome", not "Not Leader": the entry may still commit under the next
   leader, so the client must not assume it didn't happen. The HTTP layer maps that message to 504, not 503.
   Futures also time out (`orTimeout`), so a client never hangs.
@@ -93,15 +93,15 @@ higher term. Answering from local state without fresh proof of leadership is not
 - The recorded histories are also checked by the Wing–Gong linearizability checker
   (`src/test/java/com/raftdb/linearizability/Checker.java`).
 
-**Fix (ReadIndex, Raft thesis §6.4).** `RaftNode.read` (`:274-297`):
+**Fix (ReadIndex, Raft thesis §6.4).** `RaftNode.read` (`:284-307`):
 1. Only a leader accepts reads.
 2. Record a read index: the current `commitIndex`. Until this term's NOOP has committed, the leader may not know the
-   true commit index, so the read index is at least the NOOP's index (`:288`). The NOOP is appended on election at
-   `:371`.
+   true commit index, so the read index is at least the NOOP's index (`:298`). The NOOP is appended on election at
+   `:381`.
 3. Start a new round number (`++readRound`) and send AppendEntries to every follower right away.
 4. Each reply in our current term, success or not, records that the follower still accepted us as leader in
    that round (`Replication.java:110`: `ackedRound.put(peerId, round)`).
-5. `checkReads` (`RaftNode.java:302-314`) answers the read only when a majority, counting ourselves, has acked a
+5. `checkReads` (`RaftNode.java:312-324`) answers the read only when a majority, counting ourselves, has acked a
    round at or after the read's round (`Replication.acksFor`, `:67`), *and* we have applied up to the read index.
    Then it reads the local map.
 
@@ -124,16 +124,22 @@ already allows it.
 
 A client sends `SET name=raft` with its `clientId` and the next `seq`. If it reaches a follower, the reply says
 "Not Leader" plus the leader's id, and `KvClient` retries there. On the leader, `RaftNode.propose`
-(`RaftNode.java:244`) wraps the command in a log entry for the current term and calls `PersistentState.append`
-(`:260`). That writes a `[length][crc32][entry]` record to the log file and calls `FileChannel.force`
-(`PersistentState.java:108`): the entry is on disk before anything else happens. The leader remembers the
-client's future under that index and term, then immediately calls `Replication.replicate` (`:265`) instead of
-waiting for the next heartbeat. Each follower's `handleAppendEntries` (`RaftNode.java:147`) checks that the entry
-before the new one matches its own log. If they conflict, it truncates its log at the first mismatch and appends
-the new entries with the same fsync (`:202`), and only then replies. When a majority, counting the leader, holds
-the entry, `Replication.updateCommitIndex` (`Replication.java:216`) moves the commit index forward. It does this
-only for an entry from the current term, per Raft §5.4.2. `applyLog` then gives the command to
-`KVStore.apply`, which ignores it if this client's seq has already been applied, so a retry can't double-apply. It
-then completes the client's future, but only because the applied entry's term matches the proposal's. The gRPC or
-HTTP handler then sends `{"status":"ok"}`. Followers learn the new commit index on the next AppendEntries and
-apply the same entry the same way.
+(`RaftNode.java:254`) wraps the command in a log entry for the current term. It writes the entry's
+`[length][crc32][entry]` record to the log file without waiting for the disk (`PersistentState.appendBuffered`,
+`:270`) and wakes the flusher thread (`:271`). The leader remembers the client's future under that index and term,
+then immediately sends the entry to the followers (`Replication.replicate`, `:276`) instead of waiting for the next
+heartbeat. Two disk writes now happen in parallel. The flusher (`flush`, `:468`) calls `PersistentState.sync`
+(`PersistentState.java:120`): one `FileChannel.force` covers every entry appended since the last one, so 64
+concurrent clients share an fsync instead of queueing behind 64 of them (group commit). Meanwhile each follower's
+`handleAppendEntries` (`RaftNode.java:155`) checks that the entry before the new one matches its own log. If they
+conflict, it truncates at the first mismatch, appends the new entries with an fsync (`:210`), and only then replies.
+The leader commits an entry once a majority has it on disk, and it counts itself only after its own fsync has
+covered the entry (`Replication.updateCommitIndex`, `Replication.java:216` and `:221`). It commits only an entry
+from the current term, per Raft §5.4.2. `applyLog` then gives the command to `KVStore.apply`, which ignores it if
+this client's seq has already been applied, so a retry can't double-apply. It completes the client's future only
+because the applied entry's term matches the proposal's, and the gRPC or HTTP handler sends `{"status":"ok"}`.
+Followers learn the new commit index on the next AppendEntries and apply the same entry the same way.
+
+**Likely follow-up:** "Isn't it unsafe to send entries before the leader has them on disk?" No. If the leader
+crashes, it loses only entries it never counted toward a majority. An entry commits only when a majority has it on
+disk, with or without the leader. This is the optimisation in §10.2.1 of the Raft thesis.

@@ -29,50 +29,49 @@ produces, and clusters other than 5 nodes on one machine (plus 1- and 3-node in-
 
 `bench.py` starts 5 local node processes on one machine (Apple M5, macOS, JDK 27 running Java 17 bytecode),
 measures over HTTP, then kills the leader with SIGKILL 20 times. "Before" is the original code (commit `f364890`),
-"after" is this branch. Raw results: `bench_results_before_run1.json`, `bench_results_before_run2.json`,
-`bench_results_after.json`. The table below is generated from those files by `scripts/bench_table.py`. One run of
+"after" is this branch, with and without group commit. Raw results: `bench_results_before_run1.json`,
+`bench_results_before_run2.json`, `bench_results_after_no_group_commit.json`, `bench_results_after.json`. The table below is generated from those files by `scripts/bench_table.py`. One run of
 each build per column, so treat small differences as noise.
 
 <!-- bench-table:start -->
-| Metric | Before, run 1 ¹ | Before, run 2 ¹ | After |
-|---|---|---|---|
-| SET p50 (ms), 1 client, sequential | 49.08 | 49.02 | 16.0 |
-| SET p99 (ms), 1 client, sequential | 54.92 | 55.95 | 20.33 |
-| GET p50 (ms), 1 client, sequential | 0.89 | 0.94 | 0.94 |
-| GET p99 (ms), 1 client, sequential | 1.81 | 1.41 | 2.71 |
-| writes/sec, 1 client | 20.0 | 19.9 | 64.5 |
-| SET p50 / p99 (ms), 1 client | 49.98 / 54.66 | 49.91 / 66.24 | 15.82 / 21.33 |
-| writes/sec, 4 clients | 80.0 | 80.0 | 109.7 |
-| SET p50 / p99 (ms), 4 clients | 50.02 / 56.39 | 50.03 / 55.55 | 36.77 / 48.02 |
-| writes/sec, 16 clients | 320.0 | 318.5 | 198.0 |
-| SET p50 / p99 (ms), 16 clients | 50.01 / 62.01 | 50.06 / 56.14 | 81.02 / 105.27 |
-| writes/sec, 64 clients | 1277.0 | 35.2 | 234.5 |
-| SET p50 / p99 (ms), 64 clients | 49.89 / 58.89 | 49.93 / 63.6 | 275.79 / 440.37 |
-| Leader-kill trials that got a new leader within 60 s | 2 of 20 | 2 of 20 | 20 of 20 |
-| Failover time p50 / min / max (ms) ² | 715.5 / 591 / 840 | 987.0 / 749 / 1225 | 690.5 / 565 / 2361 |
-| Lost acknowledged writes / writes checked ³ | 0 / 400 | 0 / 400 | 0 / 4000 |
+| Metric | Before, run 1 ¹ | Before, run 2 ¹ | After, no group commit | After |
+|---|---|---|---|---|
+| SET p50 (ms), 1 client, sequential | 49.08 | 49.02 | 16.0 | 11.33 |
+| SET p99 (ms), 1 client, sequential | 54.92 | 55.95 | 20.33 | 16.41 |
+| GET p50 (ms), 1 client, sequential | 0.89 | 0.94 | 0.94 | 0.96 |
+| GET p99 (ms), 1 client, sequential | 1.81 | 1.41 | 2.71 | 3.06 |
+| writes/sec, 1 client | 20.0 | 19.9 | 64.5 | 80.9 |
+| SET p50 / p99 (ms), 1 client | 49.98 / 54.66 | 49.91 / 66.24 | 15.82 / 21.33 | 12.06 / 18.93 |
+| writes/sec, 4 clients | 80.0 | 80.0 | 109.7 | 168.1 |
+| SET p50 / p99 (ms), 4 clients | 50.02 / 56.39 | 50.03 / 55.55 | 36.77 / 48.02 | 23.51 / 35.24 |
+| writes/sec, 16 clients | 320.0 | 318.5 | 198.0 | 539.6 |
+| SET p50 / p99 (ms), 16 clients | 50.01 / 62.01 | 50.06 / 56.14 | 81.02 / 105.27 | 27.92 / 54.97 |
+| writes/sec, 64 clients | 1277.0 | 35.2 | 234.5 | 1479.4 |
+| SET p50 / p99 (ms), 64 clients | 49.89 / 58.89 | 49.93 / 63.6 | 275.79 / 440.37 | 42.31 / 74.51 |
+| Leader-kill trials that got a new leader within 60 s | 2 of 20 | 2 of 20 | 20 of 20 | 20 of 20 |
+| Failover time p50 / min / max (ms) ² | 715.5 / 591 / 840 | 987.0 / 749 / 1225 | 690.5 / 565 / 2361 | 700.0 / 575 / 2274 |
+| Lost acknowledged writes / writes checked ³ | 0 / 400 | 0 / 400 | 0 / 4000 | 0 / 4000 |
 
-¹ **The old build was unstable; both of its runs are shown, not just the worse one.** At 64 clients the quiet run 2 reached 35.2 writes/s because commits stalled for roughly 5 minutes, while run 1 on the same code reached 1277.0 writes/s (and an earlier 5-trial run, `bench_results_original_5trials.json`, reached 1279.1). In both 20-trial runs it got a new committing leader after only the first 2 leader kills; in every later trial no node accepted a write within 60 s (run 2's logs show a leader existed but could not commit). Run 1 overlapped with this branch's unit tests on the same machine; run 2 had the machine to itself.
+¹ Both runs of the original build are shown. Its 64-client numbers disagree (1277.0 writes/s in run 1, 35.2 in run 2) because the laptop went into clamshell sleep for 271 s during run 2's 64-client phase (macOS `pmset -g log`, 2026-12-21 13:19:55), which froze every node. So run 2's 64-client figures measure the sleep, not the code; an earlier 5-trial run, `bench_results_original_5trials.json`, reached 1279.1. In both 20-trial runs the original got a new committing leader after only the first 2 leader kills, and in every later trial no node accepted a write within 60 s. Run 1 overlapped with this branch's unit tests on the same machine.
 ² Time from the SIGKILL until some node accepts a write (HTTP 200), polling every node. Only trials that got a new leader are counted.
-³ Before each kill, 200 keys are written and acknowledged; after failover, each is read from the new leader. Trials with no new leader aren't checked, which is why the "before" columns cover fewer writes.
+³ Before each kill, 200 keys are written and acknowledged; after failover, each is read back. Trials with no new leader aren't checked, which is why the "before" columns cover fewer writes. In the "After" run each key is read from whichever node answers 200 (a leader), and 0 keys went unread; earlier runs read from the new leader only, where a 503 would have counted as lost.
 <!-- bench-table:end -->
 
 What the numbers show:
 - **Latency.** The original code replicated only on the 50 ms heartbeat, so every write took about 50 ms. Now a
-  write is sent the moment it is proposed: 16.0 ms p50 for one client, and that includes an fsync on the leader and
-  one on a follower before the acknowledgement. The original never wrote to disk.
-- **Throughput at 16 and 64 clients is lower than run 1 of the original** (198.0 vs 320.0, and 234.5 vs 1277.0
-  writes/s). Each proposal fsyncs on its own while holding the node lock, so writes queue behind each other's fsync.
-  Group commit (one fsync for many proposals) would address this and isn't done. At 64 clients the original's
-  second run stalled: every node stopped logging for about 5 minutes and the leader stopped applying entries,
-  giving 35.2 writes/s. I didn't diagnose that stall in the old code.
+  write is sent the moment it is proposed: 11.33 ms p50 for one client, including an fsync on the leader and on a
+  majority of followers before the acknowledgement. The original never wrote to disk.
+- **Throughput.** Without group commit each proposal fsynced on its own while holding the node lock, so writes
+  queued behind each other's fsync: 198.0 writes/s at 16 clients and 234.5 at 64, below the original's 320.0 and
+  1277.0. With group commit the leader fsyncs outside the lock and one fsync covers every proposal that arrived
+  meanwhile: 539.6 writes/s at 16 clients and 1479.4 at 64, with 64-client SET p50 / p99 of 42.31 / 74.51 ms
+  (275.79 / 440.37 without it). That beats the original's run 1 at 16 and 64 clients while also writing to disk.
 - **GET.** Before, a GET read the local map on whichever node got it, so it could be stale. After, it is a
-  ReadIndex read on the leader (one heartbeat round trip, no disk write). On localhost the p50 is the same.
+  ReadIndex read on the leader (one heartbeat round trip, no disk write). On localhost the p50 is about the same.
 - **Failover.** The original build elected a new leader in 2 of 20 trials. Each killed node came back with an
   empty log, and an empty follower caught up one entry per 50 ms heartbeat. Once a majority needed such a node, nothing
-  could commit until it caught up. Run 2's leader had applied index 14366, which at one entry per 50 ms is about
-  12 minutes. This branch got a new
-  leader in all 20 trials, with p50 690.5 ms and a range of 565 to 2361 ms, and lost none of the 4000 checked writes.
+  could commit until it caught up. This branch got a new leader in all 20 trials, with p50 700.0 ms and a range of
+  575 to 2274 ms, and lost none of the 4000 checked writes.
 
 ## Quick start
 
@@ -118,7 +117,7 @@ curl -i -X POST localhost:9001/api/set -d '{"key":"name","value":"raft"}'
 ```
 
 Kill the leader (Ctrl+C or `kill -9`) and another node reports `"state":"LEADER"`; in the benchmark's 20 leader
-kills that took 690.5 ms at the median, ranging from 565 to 2361 ms.
+kills that took 700.0 ms at the median, ranging from 575 to 2274 ms.
 Restart the killed node and it rejoins with its log.
 
 ### Docker Compose
@@ -193,7 +192,7 @@ they reply.
 **Storage** (`storage/PersistentState`), one directory per node:
 - `meta`: current term and vote. Rewritten as tmp file, fsync, atomic rename, fsync of the directory.
 - `log`: records of `[length][crc32][LogEntry protobuf]`, appended and fsynced (`FileChannel.force`) before the
-  RPC reply or the client's acknowledgement. Conflicting suffixes are removed with `truncate` + fsync. On startup,
+  RPC reply or the client's acknowledgement. The leader's own appends use group commit: see Replication. Conflicting suffixes are removed with `truncate` + fsync. On startup,
   a partial or corrupt record at the tail (a crash mid-append) is cut off. It was never acknowledged.
 - `snapshot`: last included index and term plus the state machine (data and dedup table), written atomically. After
   a snapshot the log file is rewritten without the covered prefix. Startup also handles a crash between those two steps.
@@ -203,7 +202,11 @@ the current leader. It is not reset on stepping down to a higher term. Resetting
 logs keep the most up-to-date node from ever running; the partition test found that. Votes require an up-to-date log
 (§5.4.1). A new leader appends a no-op so it can commit entries from earlier terms (§5.4.2).
 
-**Replication.** `propose` appends and fsyncs, then sends AppendEntries to every idle follower at once. There is at
+**Replication.** `propose` appends to the log without fsync and sends AppendEntries to every idle follower at once.
+A single flusher thread fsyncs whatever the leader has appended so far, outside the node lock, so every proposal
+that arrives during one fsync shares the next (group commit). Followers write in parallel with the leader's fsync
+(Raft thesis §10.2.1). The leader counts itself toward a majority only for entries its fsync has covered, and a
+follower fsyncs before replying, so a commit always means a majority has the entry on disk. There is at
 most one RPC in flight per follower. When it returns and the follower is still behind, the next one goes out
 immediately, so entries batch under load. A follower whose RPC failed is retried at the heartbeat interval. Followers
 reject a mismatched `prevLogIndex` with `conflictTerm`/`conflictIndex`, and the leader skips a whole term per round
@@ -228,7 +231,7 @@ is part of the snapshot.
 ## Running the tests
 
 ```bash
-mvn verify      # 53 unit tests (surefire), then 5 integration tests (failsafe) that start real node processes
+mvn verify      # 56 unit tests (surefire), then 5 integration tests (failsafe) that start real node processes
 ```
 
 Integration test logs go to `target/it-logs/<test>/`. `bench.py` (Python 3, standard library only) reproduces the
@@ -245,7 +248,8 @@ table above: `python3 bench.py out.json`, or `JAR=other.jar python3 bench.py out
 - **No membership changes.** The cluster is fixed by config.
 - **Snapshots** are taken synchronously under the node lock (a pause proportional to the data size) and sent as a
   single gRPC message, so the state must stay under 64 MB.
-- **One global lock** per node, and one fsync per append batch (no group commit across proposals).
+- **One global lock** per node. Group commit batches the leader's fsyncs, but followers still fsync once per
+  AppendEntries while holding that lock.
 - **The dedup table never shrinks**: one entry per client id, forever.
 - **HTTP writes have no request id** (see API). No auth, no TLS.
 - The whole log file is read into memory on startup. Compaction keeps it small.

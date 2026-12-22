@@ -12,6 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNS = [
     ("Before, run 1 ¹", "bench_results_before_run1.json"),
     ("Before, run 2 ¹", "bench_results_before_run2.json"),
+    ("After, no group commit", "bench_results_after_no_group_commit.json"),
     ("After", "bench_results_after.json"),
 ]
 EARLIER = "bench_results_original_5trials.json"  # the user's first run of the old code, 5 kill trials
@@ -58,17 +59,19 @@ def table():
     s2 = s(r2)
     out += [
         "",
-        f"¹ **The old build was unstable; both of its runs are shown, not just the worse one.** At 64 clients the quiet "
-        f"run 2 reached {tput(r2, 64)['writes_per_sec']} writes/s because commits stalled for roughly 5 minutes, while "
-        f"run 1 on the same code reached {tput(r1, 64)['writes_per_sec']} writes/s (and an earlier 5-trial run, "
-        f"`{EARLIER}`, reached {tput(early, 64)['writes_per_sec']}). In both 20-trial runs it got a new committing "
-        f"leader after only the first {s2['trials'] - s2['trials_without_new_leader']} leader kills; in every later "
-        f"trial no node accepted a write within 60 s (run 2's logs show a leader existed but could not commit). Run 1 overlapped with this branch's "
-        f"unit tests on the same machine; run 2 had the machine to itself.",
+        f"¹ Both runs of the original build are shown. Its 64-client numbers disagree ({tput(r1, 64)['writes_per_sec']} "
+        f"writes/s in run 1, {tput(r2, 64)['writes_per_sec']} in run 2) because the laptop went into clamshell sleep "
+        f"for 271 s during run 2's 64-client phase (macOS `pmset -g log`, 2026-12-21 13:19:55), which froze every "
+        f"node. So run 2's 64-client figures measure the sleep, not the code; an earlier 5-trial run, `{EARLIER}`, "
+        f"reached {tput(early, 64)['writes_per_sec']}. In both 20-trial runs the original got a new committing leader "
+        f"after only the first {s2['trials'] - s2['trials_without_new_leader']} leader kills, and in every later trial "
+        f"no node accepted a write within 60 s. Run 1 overlapped with this branch's unit tests on the same machine.",
         "² Time from the SIGKILL until some node accepts a write (HTTP 200), polling every node. Only trials that got a "
         "new leader are counted.",
-        "³ Before each kill, 200 keys are written and acknowledged; after failover, each is read from the new leader. "
-        "Trials with no new leader aren't checked, which is why the \"before\" columns cover fewer writes.",
+        "³ Before each kill, 200 keys are written and acknowledged; after failover, each is read back. Trials with no "
+        "new leader aren't checked, which is why the \"before\" columns cover fewer writes. In the \"After\" run each key "
+        f"is read from whichever node answers 200 (a leader), and {s(data[-1])['unverified_writes']} keys went unread; "
+        "earlier runs read from the new leader only, where a 503 would have counted as lost.",
     ]
     return "\n".join(out)
 
