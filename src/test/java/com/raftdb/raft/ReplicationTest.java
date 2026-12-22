@@ -31,6 +31,43 @@ class ReplicationTest {
         }
     }
 
+    /** Group commit: proposals that arrive while an fsync is running share the next one. */
+    @Test
+    void concurrentProposalsShareFsyncs() throws Exception {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> cfg.requestTimeoutMs = 30_000).startAll()) {
+            c.set("warmup", "1");
+            RaftNode leader = c.node(c.waitForLeader(10_000));
+            long before = leader.getLogSyncs();
+            leader.holdFlush = true; // stands in for a slow disk: all 200 arrive during one fsync
+            java.util.List<java.util.concurrent.CompletableFuture<Boolean>> fs = new java.util.ArrayList<>();
+            for (int i = 0; i < 200; i++) fs.add(leader.propose(set("k" + i, "v" + i)));
+            leader.holdFlush = false;
+            for (var f : fs) assertTrue(f.get(30, TimeUnit.SECONDS));
+            long syncs = leader.getLogSyncs() - before;
+            assertTrue(syncs <= 2, "200 proposals took " + syncs + " leader fsyncs");
+            assertEquals("v199", leader.getKvStore().get("k199"));
+        }
+    }
+
+    /** The leader may send entries before its own fsync, but counts itself toward a majority only once durable. */
+    @Test
+    void leaderCountsItselfOnlyForDurableEntries() throws Exception {
+        try (LocalCluster c = new LocalCluster(3, dir, cfg -> cfg.requestTimeoutMs = 30_000).startAll()) {
+            c.set("warmup", "1");
+            String id = c.waitForLeader(10_000);
+            RaftNode leader = c.node(id);
+            String cut = c.members.keySet().stream().filter(x -> !x.equals(id)).findFirst().orElseThrow();
+            c.isolate(cut); // leader + one follower left: commit needs both durable
+            leader.holdFlush = true;
+            java.util.concurrent.CompletableFuture<Boolean> f = leader.propose(set("x", "1"));
+            long index = leader.getLastLogIndex();
+            LocalCluster.sleep(500);
+            assertTrue(leader.getCommitIndex() < index, "committed with only one durable copy");
+            leader.holdFlush = false;
+            assertTrue(f.get(10, TimeUnit.SECONDS));
+        }
+    }
+
     /** A deposed leader's uncommitted write is overwritten by the new leader; it must never be reported as success. */
     @Test
     void overwrittenWriteIsNotAcknowledged() throws Exception {

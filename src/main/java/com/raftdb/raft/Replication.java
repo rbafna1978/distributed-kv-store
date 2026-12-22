@@ -218,7 +218,7 @@ public class Replication {
         int total = node.getConfig().getPeerIds().size() + 1;
         while (n > node.getCommitIndex()) {
             if (node.getLogEntry(n).getTerm() == node.getCurrentTerm()) {
-                int count = 1; // self
+                int count = node.getDurableIndex() >= n ? 1 : 0; // self, once our own fsync covers n
                 for (Long match : matchIndex.values()) {
                     if (match >= n) count++;
                 }

@@ -31,6 +31,24 @@ class PersistentStateTest {
     }
 
     @Test
+    void bufferedAppendIsDurableOnlyAfterSync() {
+        PersistentState s = new PersistentState(dir);
+        s.append(List.of(e(1, 1)));
+        assertEquals(1, s.getDurableIndex());
+        s.appendBuffered(List.of(e(2, 1), e(3, 1)));
+        assertEquals(3, s.getLastLogIndex());
+        assertEquals(1, s.getDurableIndex());
+        assertEquals(3, s.sync());
+        s.truncateFrom(3);
+        assertEquals(2, s.getDurableIndex());
+        s.close();
+        PersistentState again = new PersistentState(dir);
+        assertEquals(2, again.getLastLogIndex());
+        assertEquals(2, again.getDurableIndex());
+        again.close();
+    }
+
+    @Test
     void termAndVoteSurviveRestart() {
         PersistentState s = new PersistentState(dir);
         s.setTermAndVote(7, "node3");
