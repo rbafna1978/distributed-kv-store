@@ -18,7 +18,8 @@ import static java.nio.file.StandardOpenOption.*;
 
 /**
  * Raft's persistent state (Figure 2) plus the latest snapshot, kept in memory and on disk.
- * Every mutating method has fsynced its change before it returns, so callers may reply to an RPC right after.
+ * Every mutating method has fsynced its change before it returns, so callers may reply to an RPC right after,
+ * except appendBuffered: its entries are durable only once getDurableIndex() covers them (group commit).
  *
  * Files in the data dir:
  *   meta      term + votedFor, replaced atomically (write tmp, fsync, rename, fsync dir)
@@ -36,6 +37,16 @@ public class PersistentState implements Closeable {
     /** offsets.get(i) = byte offset in the log file of entries.get(i + 1). */
     private final List<Long> offsets = new ArrayList<>();
     private FileChannel log;
+    private long logSyncs = 0;
+    /** Entries up to here are fsynced. */
+    private long durableIndex;
+    /** Bumped whenever the log is truncated or rewritten, so an fsync that raced with it claims nothing. */
+    private long logGeneration = 0;
+    /**
+     * Set when an fsync of the log fails. After a failed fsync the OS may have dropped the dirty pages, so a later
+     * successful fsync proves nothing: from then on the log never claims more durability.
+     */
+    private boolean syncFailed = false;
 
     public PersistentState(Path dir) {
         this.dir = dir;
@@ -46,6 +57,7 @@ public class PersistentState implements Closeable {
             log = FileChannel.open(dir.resolve("log"), CREATE, READ, WRITE);
             loadLog();
             fsyncDir();
+            durableIndex = getLastLogIndex();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -90,8 +102,59 @@ public class PersistentState implements Closeable {
         return new ArrayList<>(entries.subList((int) i, (int) Math.min(entries.size(), i + max)));
     }
 
+    public synchronized long getLogSyncs() { return logSyncs; }
+    public synchronized long getDurableIndex() { return durableIndex; }
+
     /** Appends entries whose indexes continue the log, and fsyncs. */
     public synchronized void append(List<LogEntry> newEntries) {
+        if (newEntries.isEmpty()) return;
+        appendBuffered(newEntries);
+        checkSyncable();
+        try {
+            log.force(false);
+        } catch (IOException e) {
+            syncFailed = true;
+            throw new UncheckedIOException(e);
+        }
+        logSyncs++;
+        durableIndex = getLastLogIndex();
+    }
+
+    /**
+     * fsyncs everything appended so far and returns the durable index. The fsync runs without holding this
+     * object's lock, so appends continue meanwhile; those later appends are left for the next sync.
+     */
+    public long sync() {
+        long target, generation;
+        FileChannel ch;
+        synchronized (this) {
+            if (durableIndex >= getLastLogIndex()) return durableIndex;
+            checkSyncable();
+            target = getLastLogIndex();
+            generation = logGeneration;
+            ch = log;
+        }
+        try {
+            ch.force(false);
+        } catch (java.nio.channels.ClosedChannelException e) {
+            return getDurableIndex(); // log was rewritten (which fsyncs it) or closed
+        } catch (IOException e) {
+            synchronized (this) { syncFailed = true; }
+            throw new UncheckedIOException(e);
+        }
+        synchronized (this) {
+            logSyncs++;
+            if (generation == logGeneration && target > durableIndex) durableIndex = target;
+            return durableIndex;
+        }
+    }
+
+    private void checkSyncable() {
+        if (syncFailed) throw new UncheckedIOException(new IOException("an earlier fsync of the log failed; restart the node"));
+    }
+
+    /** Appends entries whose indexes continue the log, without fsync: see sync() and getDurableIndex(). */
+    public synchronized void appendBuffered(List<LogEntry> newEntries) {
         if (newEntries.isEmpty()) return;
         try {
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
@@ -105,7 +168,6 @@ public class PersistentState implements Closeable {
                 writeRecord(buf, e.toByteArray());
             }
             log.write(ByteBuffer.wrap(buf.toByteArray()), pos);
-            log.force(false);
             entries.addAll(newEntries);
             offsets.addAll(newOffsets);
         } catch (IOException e) {
@@ -126,6 +188,8 @@ public class PersistentState implements Closeable {
         }
         entries.subList((int) i, entries.size()).clear();
         offsets.subList((int) i - 1, offsets.size()).clear();
+        logGeneration++;
+        durableIndex = Math.min(durableIndex, getLastLogIndex());
     }
 
     /**
@@ -192,6 +256,8 @@ public class PersistentState implements Closeable {
         fsyncDir();
         log = FileChannel.open(dir.resolve("log"), CREATE, READ, WRITE);
         entries.addAll(keep);
+        logGeneration++;
+        durableIndex = getLastLogIndex(); // the new file was fsynced with everything in it
     }
 
     private void loadMeta() throws IOException {

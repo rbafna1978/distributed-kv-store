@@ -48,6 +48,12 @@ public class RaftNode {
 
     // Timers
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
+
+    // Group commit: the leader appends without fsync under the lock; one flusher thread fsyncs whatever has
+    // accumulated, so proposals that arrive during an fsync share the next one.
+    private final ExecutorService flusher = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean flushQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    volatile boolean holdFlush = false; // test hook: delays the leader's fsync
     private ScheduledFuture<?> electionTimer;
     private ScheduledFuture<?> heartbeatTimer;
 
@@ -92,6 +98,8 @@ public class RaftNode {
     public long getLastLogIndex() { return persistentState.getLastLogIndex(); }
     public long getLastLogTerm() { return persistentState.getLastLogTerm(); }
     public long getCommitIndex() { return commitIndex; }
+    public long getLogSyncs() { return persistentState.getLogSyncs(); }
+    long getDurableIndex() { return persistentState.getDurableIndex(); }
     public long getLastApplied() { return lastApplied; }
     public long getSnapshotIndex() { return persistentState.getSnapshotIndex(); }
     public long getSnapshotTerm() { return persistentState.getSnapshotTerm(); }
@@ -204,6 +212,8 @@ public class RaftNode {
             // Update commit index
             // Only entries this request verified are known to match the leader; anything past them may be stale.
             long lastNew = prevIndex + incoming.size();
+            // Entries we already had may be unsynced leftovers from when we were leader; success claims them durable.
+            if (persistentState.getDurableIndex() < lastNew) persistentState.sync();
             if (request.getLeaderCommit() > commitIndex && lastNew > commitIndex) {
                 setCommitIndex(Math.min(request.getLeaderCommit(), lastNew));
             }
@@ -257,13 +267,13 @@ public class RaftNode {
                     .setCommand(command)
                     .build();
             
-            persistentState.append(List.of(entry));
-            
+            persistentState.appendBuffered(List.of(entry));
+            requestFlush();
+
             pendingWrites.put(index, new PendingWrite(getCurrentTerm(), future));
             future.orTimeout(config.requestTimeoutMs, TimeUnit.MILLISECONDS)
                   .whenComplete((ok, ex) -> pendingWrites.remove(index));
-            replication.replicate(false);
-            replication.updateCommitIndex(); // a single-node cluster commits on its own
+            replication.replicate(false); // followers fsync in parallel with our own fsync (Raft thesis §10.2.1)
         } finally {
             lock.unlock();
         }
@@ -369,9 +379,9 @@ public class RaftNode {
         
         replication.startLeader();
         noopIndex = getLastLogIndex() + 1;
-        persistentState.append(List.of(LogEntry.newBuilder().setTerm(getCurrentTerm()).setIndex(noopIndex)
+        persistentState.appendBuffered(List.of(LogEntry.newBuilder().setTerm(getCurrentTerm()).setIndex(noopIndex)
                 .setCommand(Command.newBuilder().setOperation(Command.Operation.NOOP)).build()));
-        replication.updateCommitIndex(); // single-node cluster
+        requestFlush();
         startHeartbeatTimer();
     }
 
@@ -409,6 +419,7 @@ public class RaftNode {
             try {
                 if (state == RaftState.LEADER) {
                     replication.replicate(true);
+                    if (getDurableIndex() < getLastLogIndex()) requestFlush(); // retry a flush that failed
                 } else {
                     heartbeatTimer.cancel(false);
                 }
@@ -451,7 +462,31 @@ public class RaftNode {
         }
     }
 
+    private void requestFlush() {
+        if (flushQueued.compareAndSet(false, true)) flusher.execute(this::flush);
+    }
+
+    private void flush() {
+        flushQueued.set(false); // appends from here on queue another flush
+        while (holdFlush) {
+            try { Thread.sleep(5); } catch (InterruptedException e) { return; }
+        }
+        try {
+            persistentState.sync();
+        } catch (RuntimeException e) {
+            logger.error("fsync of the log failed: {}", e.getMessage()); // entries stay uncounted
+            return;
+        }
+        lock.lock();
+        try {
+            if (state == RaftState.LEADER) replication.updateCommitIndex();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public void stop() {
+        flusher.shutdownNow();
         scheduler.shutdownNow();
         lock.lock();
         try {
