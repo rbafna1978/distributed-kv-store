@@ -53,6 +53,21 @@ def get(port, key):
     return val, (time.perf_counter() - t0) * 1000
 
 
+def read_from_leader(nodes, key, wait_s=10):
+    """(True, value) from the first node that answers 200 (only a leader does), or (False, None) if none did.
+    A 503 from a node that was just deposed says nothing about whether the key exists."""
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        for n in nodes():
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{HTTP[n]}/api/get?key={key}", timeout=TIMEOUT) as r:
+                    return True, json.loads(r.read())["value"]
+            except Exception:
+                pass
+        time.sleep(0.05)
+    return False, None
+
+
 def pct(xs, p):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(len(xs) * p / 100))]
@@ -96,6 +111,16 @@ class Cluster:
                 if code == 200:
                     return n
             time.sleep(0.05)
+        return None
+
+    def find_stable_leader(self, wait_s=30, hold_s=2):
+        """A leader that still accepts writes hold_s later, so measurements don't start mid-election."""
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            first = self.find_leader(wait_s=max(1, deadline - time.time()))
+            time.sleep(hold_s)
+            if first and self.find_leader(wait_s=1) == first:
+                return first
         return None
 
 
@@ -165,11 +190,18 @@ def failover_trial(cluster, trial, keys=200):
     failover_ms = (time.time() - t0) * 1000
 
     # No leader within 60s means the cluster is unavailable; whether writes were lost is then unknown (None).
-    lost = [k for k in acked if get(HTTP[new_leader], k)[0] != k] if new_leader else None
+    # A key counts as lost only if a leader answered and the value was wrong; a key no leader would serve
+    # within 10s is "unverified" rather than lost.
+    lost, unverified = None, None
+    if new_leader:
+        reads = [(k, read_from_leader(cluster.alive, k)) for k in acked]
+        lost = [k for k, (ok, v) in reads if ok and v != k]
+        unverified = [k for k, (ok, _) in reads if not ok]
     cluster.start(leader)          # bring the old leader back as a follower
     time.sleep(2)
     return {"trial": trial, "old_leader": leader, "new_leader": new_leader,
             "acked_writes": len(acked), "lost_writes": None if lost is None else len(lost),
+            "unverified_writes": None if unverified is None else len(unverified),
             "failover_ms": round(failover_ms) if new_leader else None}
 
 
@@ -179,7 +211,7 @@ def main():
     cluster = Cluster()
     try:
         cluster.start_all()
-        leader = cluster.find_leader(wait_s=30)
+        leader = cluster.find_stable_leader(wait_s=30)
         if not leader:
             sys.exit("No leader elected within 30s. Check bench_logs/.")
         print(f"Leader: {leader}")
@@ -206,6 +238,7 @@ def main():
             "failover_max_ms": max(ok) if ok else None,
             "acked_writes_checked": sum(r["acked_writes"] for r in results["failover"] if r["lost_writes"] is not None),
             "lost_writes": sum(r["lost_writes"] for r in results["failover"] if r["lost_writes"] is not None),
+            "unverified_writes": sum(r.get("unverified_writes") or 0 for r in results["failover"]),
         }
         print("failover summary:", results["failover_summary"])
 
